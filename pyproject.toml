@@ -1,0 +1,10 @@
+[project]
+name = "alts-trading-assistant"
+version = "0.1.0"
+description = "BTC 90% FRVP + High-Beta Top-20 Altcoin Basket Trading Cockpit for CEX Perpetual Futures"
+requires-python = ">=3.11"
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+pythonpath = ["backend"]
+testpaths = ["backend/tests"]

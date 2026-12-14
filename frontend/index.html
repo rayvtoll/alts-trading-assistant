@@ -1,0 +1,342 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Alts Trading Assistant — BTC 90% FRVP + High-Beta Basket Cockpit</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+  <script src="/static/vendor/lightweight-charts.standalone.production.js"></script>
+</head>
+<body>
+  <!-- ==================== TOP REGIME & STATUS BAR ==================== -->
+  <header class="topbar">
+    <div class="brand-group">
+      <div class="brand-logo">
+        <span class="brand-dot"></span>
+        <span>ALTS COCKPIT</span>
+      </div>
+      <span id="mode-pill" class="pill pill-dry">DRY RUN</span>
+      <span id="hedge-pill" class="pill">Hedge: Checking…</span>
+      <span class="pill pill-shield" title="BTC is hard-blacklisted inside the exchange adapter to protect your running BTC algorithm">
+        BTC Blacklisted
+      </span>
+    </div>
+
+    <div class="regime-strip" id="regime-strip">
+      <div class="regime-item">
+        <span class="regime-label">BTC</span>
+        <span class="regime-val mono" id="reg-btc-px">--</span>
+        <span class="mono" id="reg-btc-24h">--</span>
+      </div>
+      <div class="regime-item">
+        <span class="regime-label">ETH/BTC</span>
+        <span class="regime-val mono" id="reg-ethbtc-px">--</span>
+        <span class="mono" id="reg-ethbtc-7d">--</span>
+      </div>
+      <div class="regime-item">
+        <span class="regime-label">SOL/BTC</span>
+        <span class="regime-val mono" id="reg-solbtc-px">--</span>
+        <span class="mono" id="reg-solbtc-7d">--</span>
+      </div>
+      <span id="reg-leader-pill" class="pill pill-cyan">Loading regime…</span>
+    </div>
+
+    <div class="account-group">
+      <div class="equity-box">
+        <span class="equity-label" id="equity-source-label">Equity</span>
+        <span class="equity-val mono" id="equity-val">--</span>
+      </div>
+      <button id="btn-refresh-scan" class="btn btn-xs">Refresh Scan</button>
+    </div>
+  </header>
+
+  <!-- ==================== LIVE 3F SIGNAL STRIP (D20 + 4H 8/21 EMA + 7d POC + ECO GATE) ==================== -->
+  <section class="signal-3f-bar" id="signal-3f-bar">
+    <div class="signal-3f-left">
+      <span id="sig3f-hero" class="signal-hero">3F: LOADING…</span>
+      <div class="signal-gates" id="sig3f-gates"></div>
+    </div>
+    <div class="toolbar-group">
+      <span id="sig3f-summary" style="font-size:11px;color:var(--text-dim);">Evaluating Daily 20 EMA, 4H 8/21 EMA, 7d POC &amp; Eco Gate…</span>
+      <button id="btn-load-3f-basket" class="btn btn-xs" style="display:none;">Load 3F Basket</button>
+      <button id="btn-refresh-3f" class="btn btn-xs">Refresh 3F</button>
+    </div>
+  </section>
+
+  <!-- ==================== CRITICAL / SL-FAILURE RED ALERT BANNER ==================== -->
+  <section id="alert-banner-stack" class="alert-banner-stack"></section>
+
+  <!-- ==================== MAIN TWO-COLUMN COCKPIT ==================== -->
+  <main class="workspace">
+    <!-- LEFT COLUMN: BTC LIGHTWEIGHT CHART + 90% FRVP -->
+    <section class="panel">
+      <div class="panel-header">
+        <div class="panel-title">
+          <span>BTC/USDT Perpetual — 90% Fixed Range Volume Profile</span>
+          <span id="frvp-meta-pill" class="pill">90% VA</span>
+        </div>
+        <div class="toolbar-group">
+          <div class="seg-group" id="feed-toggle">
+            <button class="seg-btn active" data-feed="binance" title="Deepest volume profile accuracy">Binance</button>
+            <button class="seg-btn" data-feed="blofin" title="Exact BloFin venue prices">BloFin</button>
+          </div>
+          <div class="seg-group" id="tf-toggle">
+            <button class="seg-btn" data-tf="5m">5m</button>
+            <button class="seg-btn active" data-tf="15m">15m</button>
+            <button class="seg-btn" data-tf="30m">30m</button>
+            <button class="seg-btn" data-tf="1h">1h</button>
+            <button class="seg-btn" data-tf="4h">4h</button>
+            <button class="seg-btn" data-tf="1d">1d</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="chart-toolbar">
+        <div class="toolbar-group">
+          <span class="regime-label">FRVP:</span>
+          <button class="btn btn-xs" data-preset-days="1">1D</button>
+          <button class="btn btn-xs" data-preset-days="3">3D</button>
+          <button class="btn btn-xs btn-active" data-preset-days="7">7D</button>
+          <button class="btn btn-xs" data-preset-days="14">14D</button>
+          <button class="btn btn-xs" id="btn-draw-frvp-1click" title="Click 1 starting candle on chart — extends right to live candle and recalculates every 15s">1-Click (→ Now)</button>
+          <button class="btn btn-xs" id="btn-draw-frvp-2click" title="Click start & end candles — fixed range with bounded VAH/POC/VAL lines (Extend Right OFF)">2-Click Fixed</button>
+        </div>
+        <div class="toolbar-group">
+          <button class="btn btn-xs btn-active" id="btn-extend-right" title="Toggle Extend Right (auto-recalculates 90% FRVP every ~15s and extends lines right)">Extend Right: ON</button>
+          <button class="btn btn-xs" id="btn-save-range">Save Range</button>
+          <button class="btn btn-xs" id="btn-recompute-frvp">Recalc</button>
+        </div>
+      </div>
+
+      <div class="frvp-status-bar">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <span id="frvp-status-pill" class="pill">Calculating…</span>
+          <span id="frvp-status-detail" style="font-size:12px;color:var(--text-dim);">Loading BTC 90% Value Area…</span>
+        </div>
+        <div class="frvp-levels mono">
+          <span class="level-chip">
+            <span class="level-dot" style="background:#38bdf8;"></span>
+            <span>VAH:</span>
+            <strong id="lvl-vah">--</strong>
+          </span>
+          <span class="level-chip">
+            <span class="level-dot" style="background:#f59e0b;"></span>
+            <span>POC:</span>
+            <strong id="lvl-poc">--</strong>
+          </span>
+          <span class="level-chip">
+            <span class="level-dot" style="background:#38bdf8;"></span>
+            <span>VAL:</span>
+            <strong id="lvl-val">--</strong>
+          </span>
+        </div>
+      </div>
+
+      <div class="chart-stage" id="chart-stage">
+        <div id="btc-chart-container"></div>
+        <canvas id="frvp-overlay-canvas"></canvas>
+        <div id="draw-hint-toast" class="draw-hint-toast">
+          <span id="draw-hint-text">Click START candle on chart for 90% FRVP</span>
+          <button id="btn-cancel-draw" class="btn btn-xs">Cancel</button>
+        </div>
+      </div>
+
+      <div class="saved-ranges-bar">
+        <span class="regime-label">Saved Ranges:</span>
+        <div id="saved-ranges-list" style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+          <span style="color:var(--text-muted);font-size:11px;">None saved yet</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- RIGHT COLUMN: TOP-20 SCANNER + EXECUTION PANEL -->
+    <div class="right-col">
+      <!-- TOP-20 / BEST 5 / WORST 5 SCANNER -->
+      <section class="panel">
+        <div class="panel-header">
+          <div class="panel-title">
+            <span>Top-20 (7d Median Vol)</span>
+            <span id="selected-count-pill" class="pill pill-cyan">0 selected</span>
+          </div>
+          <div class="toolbar-group">
+            <div class="seg-group" id="scanner-tabs">
+              <button class="seg-btn active-long" data-tab="best">Best 5 (Long)</button>
+              <button class="seg-btn" data-tab="worst">Worst 5 (Short)</button>
+              <button class="seg-btn" data-tab="all">All 20</button>
+            </div>
+            <button id="btn-reset-selection" class="btn btn-xs" title="Reset checkboxes to algorithmic Top/Worst 5">Auto-5</button>
+          </div>
+        </div>
+        <div id="scanner-list" class="scanner-list">
+          <div class="empty-state">Scanning BloFin Top-20 perpetuals by 7-day median volume…</div>
+        </div>
+      </section>
+
+      <!-- EXECUTION PANEL -->
+      <section class="panel">
+        <div class="panel-header">
+          <div class="panel-title">
+            <span>Basket Execution</span>
+            <span class="pill">Equal Margin · 7x Isolated</span>
+          </div>
+          <div class="seg-group" id="dir-toggle">
+            <button class="seg-btn active-long" data-dir="long">LONG</button>
+            <button class="seg-btn" data-dir="short">SHORT</button>
+          </div>
+        </div>
+
+        <div class="exec-body">
+          <div class="form-grid">
+            <div class="field">
+              <label for="inp-risk">Combined Risk (%) <span class="mono" style="color:var(--text-muted);">per basket</span></label>
+              <input id="inp-risk" type="number" step="0.1" min="0.1" max="5.0" value="1.0" />
+            </div>
+            <div class="field">
+              <label for="inp-sl">Auto Stop-Loss (%) <span style="color:var(--green);">ALWAYS ON</span></label>
+              <input id="inp-sl" type="number" step="0.5" min="1.0" max="20.0" value="7.0" />
+            </div>
+            <div class="field">
+              <label for="inp-lev">Leverage (Isolated) <span id="liq-est-hint" class="mono" style="color:var(--text-muted);">Liq ~13.3%</span></label>
+              <input id="inp-lev" type="number" step="1" min="1" max="20" value="7" />
+            </div>
+            <div class="field">
+              <label for="inp-eq-override">Equity Override ($) <span style="color:var(--text-muted);">optional</span></label>
+              <input id="inp-eq-override" type="number" step="100" min="10" placeholder="Use live equity" />
+            </div>
+          </div>
+
+          <div class="tp-row">
+            <label class="switch-label">
+              <input id="chk-auto-tp" type="checkbox" />
+              <span>Auto Take-Profit at <span id="tp-pct-preview" class="mono" style="color:var(--cyan);">14.0%</span></span>
+            </label>
+            <div class="tp-mult-box">
+              <span style="font-size:11px;color:var(--text-dim);">n × SL:</span>
+              <input id="inp-tp-mult" type="number" step="0.25" min="0.5" max="10.0" value="2.0" disabled />
+            </div>
+          </div>
+
+          <div class="field">
+            <label for="sel-auto-manage">
+              <span>Auto-Exit Watcher (10s background poll)</span>
+              <span style="color:var(--cyan);">Triggers @ +1R</span>
+            </label>
+            <select id="sel-auto-manage">
+              <option value="none">Manual — Fixed SL only</option>
+              <option value="trail_7">Auto-Trail 7% after +1R ★ (5/5 yrs green, +73%)</option>
+              <option value="trail_5">Auto-Trail 5% after +1R ★ (DD 9.0%, Sh 1.23)</option>
+              <option value="scale50_be">Auto Scale 50% @ +1R + BE ★ (5/5 yrs, DD 6.8%)</option>
+              <option value="be_1r">Auto-BE @ +1R (+0.10% fee buffer)</option>
+            </select>
+          </div>
+
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+            <span style="font-size:11px;color:var(--text-dim);font-weight:600;">Entry Mode:</span>
+            <div class="seg-group" id="entry-mode-toggle">
+              <button class="seg-btn active" data-mode="limit_chase" title="Chases best bid/ask for 0.02% maker fee, falls back to Market on timeout/drift">
+                Limit Chase → Market
+              </button>
+              <button class="seg-btn" data-mode="market" title="Instant market fill across all selected coins">
+                Instant Market
+              </button>
+            </div>
+          </div>
+
+          <div class="summary-strip mono">
+            <div class="sum-cell">
+              <span class="sum-label">Risk / Coin</span>
+              <span class="sum-val" id="sum-risk-coin">--</span>
+            </div>
+            <div class="sum-cell">
+              <span class="sum-label">Notional / Coin</span>
+              <span class="sum-val" id="sum-notional-coin">--</span>
+            </div>
+            <div class="sum-cell">
+              <span class="sum-label">Total Margin</span>
+              <span class="sum-val" id="sum-total-margin">--</span>
+            </div>
+            <div class="sum-cell">
+              <span class="sum-label">Margin % Eq</span>
+              <span class="sum-val" id="sum-margin-pct">--</span>
+            </div>
+          </div>
+
+          <button id="btn-preview-execute" class="btn btn-long cta-btn">
+            Preview &amp; Execute LONG Basket (0)
+          </button>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <!-- ==================== BOTTOM SECTION: ACTIVE BASKETS & AUDIT LOG ==================== -->
+  <section class="bottom-section">
+    <div class="panel">
+      <div class="panel-header">
+        <div class="panel-title">
+          <span>Tracked Alt Baskets</span>
+          <span class="pill">Only App-Tracked Alt Legs · Never Touches BTC</span>
+        </div>
+        <div class="toolbar-group">
+          <div class="seg-group" id="bottom-tabs">
+            <button class="seg-btn active" data-btab="open">Open Baskets</button>
+            <button class="seg-btn" data-btab="history">History</button>
+            <button class="seg-btn" data-btab="audit">Audit Log</button>
+          </div>
+          <button id="btn-refresh-baskets" class="btn btn-xs">Refresh</button>
+        </div>
+      </div>
+      <div id="baskets-container" class="baskets-wrap">
+        <div class="empty-state">No open alt baskets yet. Spot a BTC deviation/reclaim on the 90% FRVP and execute your selected 5 alts above.</div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== PRE-TRADE CONFIRMATION MODAL ==================== -->
+  <div id="preview-modal" class="modal-backdrop">
+    <div class="modal-card">
+      <div class="modal-head">
+        <div>
+          <strong id="modal-title" style="font-size:15px;">Confirm Basket Execution</strong>
+          <div id="modal-subtitle" style="font-size:11px;color:var(--text-dim);margin-top:2px;"></div>
+        </div>
+        <button id="btn-modal-close" class="btn btn-xs">Close</button>
+      </div>
+      <div class="modal-body">
+        <div id="modal-errors"></div>
+        <div id="modal-summary" class="summary-strip mono"></div>
+        <div style="overflow-x:auto;">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Coin</th>
+                <th>Price</th>
+                <th>Contracts</th>
+                <th>Notional</th>
+                <th>Margin (Iso)</th>
+                <th>Risk ($)</th>
+                <th>Auto SL</th>
+                <th>Auto TP</th>
+                <th>Est. Fee (Mk/Tk)</th>
+              </tr>
+            </thead>
+            <tbody id="modal-legs-tbody"></tbody>
+          </table>
+        </div>
+        <div class="field">
+          <label for="inp-basket-note">Trade Note (optional — e.g. "BTC VAL reclaim @ 90% FRVP")</label>
+          <input id="inp-basket-note" type="text" placeholder="BTC deviation below VAL + reclaim..." />
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button id="btn-modal-cancel" class="btn">Cancel</button>
+        <button id="btn-modal-confirm" class="btn btn-long">Confirm &amp; Fire Orders</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast-container" class="toast-container"></div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
