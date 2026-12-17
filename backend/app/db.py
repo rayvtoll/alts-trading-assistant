@@ -276,6 +276,21 @@ class Database:
         row = await cur.fetchone()
         return dict(row) if row else None
 
+    async def has_other_open_leg(
+        self, symbol: str, direction: str, exclude_leg_id: int
+    ) -> bool:
+        """Return True if another OPEN/UNPROTECTED tracked leg shares (symbol, direction)."""
+        cur = await self.conn.execute(
+            """
+            SELECT 1 FROM basket_legs
+            WHERE symbol = ? AND direction = ? AND id != ?
+              AND status IN ('OPEN', 'UNPROTECTED') AND remaining_contracts > 0
+            LIMIT 1
+            """,
+            (symbol, direction, exclude_leg_id),
+        )
+        return (await cur.fetchone()) is not None
+
     async def get_basket(self, basket_id: int) -> Optional[dict[str, Any]]:
         cur = await self.conn.execute("SELECT * FROM baskets WHERE id = ?", (basket_id,))
         row = await cur.fetchone()

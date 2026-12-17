@@ -3,10 +3,7 @@
 __pycache__/
 *.pyc
 .pytest_cache/
-data/*.db
-data/*.db-journal
-data/*.db-wal
-data/*.db-shm
+data/*
 data/backtest_cache/*
 .DS_Store
 *.log

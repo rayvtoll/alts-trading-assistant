@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import math
-from typing import Any, Optional
+import time
+from typing import Any, Awaitable, Callable, Optional, TypeVar
 
 import ccxt.async_support as ccxt
 
@@ -12,6 +14,14 @@ from app.config import Settings
 from app.exchange.base import MarketSpec, TopOfBook, assert_not_btc, extract_base_asset
 
 logger = logging.getLogger(__name__)
+T = TypeVar("T")
+
+
+def _is_rate_limit_error(exc: Exception) -> bool:
+    if isinstance(exc, ccxt.RateLimitExceeded):
+        return True
+    msg = str(exc).lower()
+    return "429" in msg or "too many requests" in msg or "rate limit" in msg
 
 
 class BloFinAdapter:
@@ -21,6 +31,7 @@ class BloFinAdapter:
         self.settings = settings
         blofin_conf: dict[str, Any] = {
             "enableRateLimit": True,
+            "rateLimit": 150,  # Polite 150ms spacing to share BloFin UID quota safely with BTC bot
             "options": {"defaultType": "swap"},
         }
         if settings.has_credentials:
@@ -44,6 +55,72 @@ class BloFinAdapter:
             "is_hedge": None,
             "note": "Not verified yet",
         }
+        # Centralized pacing & caching to prevent BloFin HTTP 429 bursts
+        self._private_lock = asyncio.Lock()
+        self._last_private_call_ts: float = 0.0
+        self._min_private_gap_sec: float = 0.22  # <= ~4.5 private req/s
+        self._public_sem = asyncio.Semaphore(3)
+        self._leverage_cache: dict[tuple[str, str], int] = {}
+
+    async def _paced_private(
+        self,
+        fn: Callable[..., Awaitable[T]],
+        *args: Any,
+        retries: int = 4,
+        **kwargs: Any,
+    ) -> T:
+        """Serialize private BloFin requests with minimum spacing and automatic 429 backoff."""
+        for attempt in range(retries):
+            async with self._private_lock:
+                now = time.monotonic()
+                wait = self._min_private_gap_sec - (now - self._last_private_call_ts)
+                if wait > 0:
+                    await asyncio.sleep(wait)
+                self._last_private_call_ts = time.monotonic()
+                try:
+                    return await fn(*args, **kwargs)
+                except Exception as exc:
+                    if _is_rate_limit_error(exc) and attempt < retries - 1:
+                        backoff = 0.6 * (2 ** attempt)
+                        logger.warning(
+                            "BloFin 429 rate-limit on %s (attempt %d/%d) — retrying in %.1fs",
+                            getattr(fn, "__name__", str(fn)),
+                            attempt + 1,
+                            retries,
+                            backoff,
+                        )
+                        self._last_private_call_ts = time.monotonic() + backoff
+                    else:
+                        raise
+            await asyncio.sleep(0.6 * (2 ** attempt))
+        raise RuntimeError("Exhausted retries on BloFin private request")
+
+    async def _paced_public(
+        self,
+        fn: Callable[..., Awaitable[T]],
+        *args: Any,
+        retries: int = 3,
+        **kwargs: Any,
+    ) -> T:
+        """Bound concurrent public BloFin requests and retry gracefully on HTTP 429."""
+        for attempt in range(retries):
+            async with self._public_sem:
+                try:
+                    return await fn(*args, **kwargs)
+                except Exception as exc:
+                    if _is_rate_limit_error(exc) and attempt < retries - 1:
+                        backoff = 0.5 * (2 ** attempt)
+                        logger.warning(
+                            "BloFin 429 on public %s (attempt %d/%d) — retrying in %.1fs",
+                            getattr(fn, "__name__", str(fn)),
+                            attempt + 1,
+                            retries,
+                            backoff,
+                        )
+                    else:
+                        raise
+            await asyncio.sleep(0.5 * (2 ** attempt))
+        raise RuntimeError("Exhausted retries on BloFin public request")
 
     async def initialize(self) -> None:
         if self._initialized:
@@ -207,7 +284,7 @@ class BloFinAdapter:
         return await self.blofin.fetch_tickers()
 
     async def fetch_top_of_book(self, symbol: str) -> TopOfBook:
-        ob = await self.blofin.fetch_order_book(symbol, limit=5)
+        ob = await self._paced_public(self.blofin.fetch_order_book, symbol, limit=5)
         bids = ob.get("bids") or []
         asks = ob.get("asks") or []
         if bids and asks:
@@ -216,7 +293,7 @@ class BloFinAdapter:
             mid = (bid + ask) / 2.0
             spread_bps = ((ask - bid) / mid * 10_000.0) if mid > 0 else 0.0
             return TopOfBook(symbol=symbol, bid=bid, ask=ask, last=mid, spread_bps=spread_bps)
-        t = await self.blofin.fetch_ticker(symbol)
+        t = await self._paced_public(self.blofin.fetch_ticker, symbol)
         last = float(t.get("last") or t.get("close") or 0.0)
         bid = float(t.get("bid") or last)
         ask = float(t.get("ask") or last)
@@ -306,7 +383,7 @@ class BloFinAdapter:
         """Return (equity_usdt, source). Uses live BloFin balance if keys exist & not dry_run."""
         if self.settings.has_credentials:
             try:
-                bal = await self.blofin.fetch_balance({"type": "swap"})
+                bal = await self._paced_private(self.blofin.fetch_balance, {"type": "swap"})
                 usdt = bal.get("USDT") or {}
                 total = float(usdt.get("total") or 0.0)
                 if total <= 0:
@@ -326,12 +403,17 @@ class BloFinAdapter:
         self, symbol: str, direction: str, leverage: int
     ) -> None:
         assert_not_btc(symbol, action="set_isolated_leverage")
+        cache_key = (symbol, direction.lower())
+        if self._leverage_cache.get(cache_key) == leverage:
+            return
         try:
-            await self.blofin.set_leverage(
+            await self._paced_private(
+                self.blofin.set_leverage,
                 symbol=symbol,
                 leverage=leverage,
                 params={"marginMode": "isolated", "positionSide": direction},
             )
+            self._leverage_cache[cache_key] = leverage
         except Exception as exc:
             logger.warning(
                 "set_leverage(%s, %s, %dx) returned notice: %s",
@@ -342,38 +424,146 @@ class BloFinAdapter:
             )
 
     async def place_post_only_limit(
-        self, symbol: str, direction: str, contracts: float, price: float
+        self,
+        symbol: str,
+        direction: str,
+        contracts: float,
+        price: float,
+        reduce_only: bool = False,
     ) -> dict[str, Any]:
         assert_not_btc(symbol, action="place_post_only_limit")
-        side = "buy" if direction == "long" else "sell"
+        if reduce_only:
+            side = "sell" if direction == "long" else "buy"
+        else:
+            side = "buy" if direction == "long" else "sell"
         amt = self.format_amount(symbol, contracts)
         px = self.format_price(symbol, price)
-        return await self.blofin.create_order(
+        params: dict[str, Any] = {
+            "marginMode": "isolated",
+            "positionSide": direction,
+            "postOnly": True,
+        }
+        if reduce_only:
+            params["reduceOnly"] = True
+        return await self._paced_private(
+            self.blofin.create_order,
             symbol=symbol,
             type="limit",
             side=side,
             amount=amt,
             price=px,
-            params={
-                "marginMode": "isolated",
-                "positionSide": direction,
-                "postOnly": True,
-            },
+            params=params,
         )
 
     async def fetch_order_status(self, order_id: str, symbol: str) -> dict[str, Any]:
         assert_not_btc(symbol, action="fetch_order_status")
-        return await self.blofin.fetch_order(order_id, symbol)
+        return await self._paced_private(self.blofin.fetch_order, order_id, symbol)
+
+    async def fetch_order_fill(
+        self, order_id: str, symbol: str, retries: int = 3
+    ) -> dict[str, Any]:
+        """Fetch actual executed average fill price, filled qty, and fee after a market order."""
+        assert_not_btc(symbol, action="fetch_order_fill")
+
+        last: dict[str, Any] = {}
+        for attempt in range(retries):
+            try:
+                st = await self._paced_private(self.blofin.fetch_order, order_id, symbol)
+                last = st
+                avg = float(st.get("average") or 0.0)
+                filled = float(st.get("filled") or 0.0)
+                if avg > 0 and filled > 0:
+                    return st
+            except Exception as exc:
+                logger.debug("fetch_order_fill(%s, %s) attempt %d: %s", order_id, symbol, attempt + 1, exc)
+            if attempt < retries - 1:
+                await asyncio.sleep(0.35 * (attempt + 1))
+        return last
+
+    async def fetch_closed_position_pnl(
+        self,
+        symbol: str,
+        direction: str,
+        opened_at_ts: float,
+        closed_at_ts: Optional[float] = None,
+    ) -> Optional[dict[str, float]]:
+        """
+        Query BloFin's native /api/v1/account/positions-history to retrieve exact
+        exchange-settled net realizedPnl (including trading fees & funding),
+        openAveragePrice, and closeAveragePrice for a closed isolated Hedge-Mode leg.
+        """
+        if not self.settings.has_credentials:
+            return None
+        method = getattr(self.blofin, "privateGetAccountPositionsHistory", None)
+        if method is None:
+            return None
+
+        market = self._markets.get(symbol) or {}
+        inst_id = str(market.get("id") or symbol.split(":")[0].replace("/", "-"))
+        try:
+            resp = await self._paced_private(method, {"instId": inst_id, "limit": "20"})
+            rows = resp.get("data") or []
+        except Exception as exc:
+            logger.debug("positions-history fetch failed for %s: %s", symbol, exc)
+            return None
+
+        best_row: Optional[dict[str, Any]] = None
+        best_score = float("inf")
+        for row in rows:
+            if str(row.get("marginMode") or "").lower() != "isolated":
+                continue
+            if str(row.get("positionSide") or "").lower() != direction.lower():
+                continue
+            c_ms = float(row.get("createTime") or 0.0)
+            u_ms = float(row.get("updateTime") or 0.0)
+            if c_ms <= 0 or u_ms <= 0:
+                continue
+            c_sec = c_ms / 1000.0
+            u_sec = u_ms / 1000.0
+            # Open time should be within 120s of our recorded opened_at_ts
+            open_diff = abs(c_sec - opened_at_ts)
+            if open_diff > 180.0:
+                continue
+            close_diff = abs(u_sec - closed_at_ts) if closed_at_ts else 0.0
+            if closed_at_ts and close_diff > 300.0:
+                continue
+            score = open_diff + close_diff
+            if score < best_score:
+                best_score = score
+                best_row = row
+
+        if best_row is None:
+            return None
+
+        return {
+            "realized_pnl_usd": float(best_row.get("realizedPnl") or 0.0),
+            "open_avg_price": float(best_row.get("openAveragePrice") or 0.0),
+            "close_avg_price": float(best_row.get("closeAveragePrice") or 0.0),
+            "fee_usd": float(best_row.get("fee") or 0.0),
+            "closed_at_ts": float(best_row.get("updateTime") or 0.0) / 1000.0,
+        }
 
     async def cancel_order_safe(
-        self, order_id: str, symbol: str, tpsl: bool = False
-    ) -> None:
+        self,
+        order_id: str,
+        symbol: str,
+        tpsl: bool = False,
+        trigger: bool = False,
+    ) -> bool:
         assert_not_btc(symbol, action="cancel_order")
-        params = {"tpsl": True} if tpsl else {}
+        params: dict[str, Any] = {}
+        if trigger:
+            params["trigger"] = True
+        elif tpsl:
+            params["tpsl"] = True
         try:
-            await self.blofin.cancel_order(order_id, symbol, params=params)
+            await self._paced_private(self.blofin.cancel_order, order_id, symbol, params=params)
+            return True
         except Exception as exc:
-            logger.debug("cancel_order(%s, %s) notice: %s", order_id, symbol, exc)
+            logger.debug(
+                "cancel_order(%s, %s, params=%s) notice: %s", order_id, symbol, params, exc
+            )
+            return False
 
     async def place_market_order(
         self,
@@ -394,7 +584,8 @@ class BloFinAdapter:
         }
         if reduce_only:
             params["reduceOnly"] = True
-        return await self.blofin.create_order(
+        return await self._paced_private(
+            self.blofin.create_order,
             symbol=symbol,
             type="market",
             side=side,
@@ -409,7 +600,8 @@ class BloFinAdapter:
         close_side = "sell" if direction == "long" else "buy"
         amt = self.format_amount(symbol, contracts)
         px = self.format_price(symbol, sl_price)
-        return await self.blofin.create_order(
+        return await self._paced_private(
+            self.blofin.create_order,
             symbol=symbol,
             type="market",
             side=close_side,
@@ -429,7 +621,8 @@ class BloFinAdapter:
         close_side = "sell" if direction == "long" else "buy"
         amt = self.format_amount(symbol, contracts)
         px = self.format_price(symbol, tp_price)
-        return await self.blofin.create_order(
+        return await self._paced_private(
+            self.blofin.create_order,
             symbol=symbol,
             type="limit",
             side=close_side,
@@ -443,32 +636,50 @@ class BloFinAdapter:
         )
 
     async def cancel_symbol_tpsl(self, symbol: str, direction: str) -> int:
-        """Cancel open TPSL orders on BloFin matching (symbol, direction)."""
+        """
+        Cancel ALL open conditional SL/TP orders on BloFin matching (symbol, direction):
+          1. Algo / Trigger orders (params={'trigger': True}) — where CCXT routes standalone stopLossPrice SLs
+          2. Native TPSL orders    (params={'tpsl': True})    — combined/position TPSL orders
+        """
         assert_not_btc(symbol, action="cancel_symbol_tpsl")
         cancelled = 0
-        try:
-            tpsl_orders = await self.blofin.fetch_open_orders(
-                symbol=symbol, params={"tpsl": True}
-            )
-            for o in tpsl_orders:
-                pos_side = str((o.get("info") or {}).get("positionSide") or "").lower()
-                if pos_side and pos_side != direction:
-                    continue
-                oid = str(o.get("id") or "")
-                if oid:
-                    await self.cancel_order_safe(oid, symbol, tpsl=True)
-                    cancelled += 1
-        except Exception as exc:
-            logger.warning("cancel_symbol_tpsl(%s) failed: %s", symbol, exc)
+        target_dir = direction.lower()
+
+        for kind, flag_params, is_trigger, is_tpsl in (
+            ("trigger", {"trigger": True}, True, False),
+            ("tpsl", {"tpsl": True}, False, True),
+        ):
+            try:
+                orders = await self._paced_private(
+                    self.blofin.fetch_open_orders,
+                    symbol=symbol,
+                    params=flag_params,
+                )
+                for o in orders:
+                    info = o.get("info") or {}
+                    pos_side = str(info.get("positionSide") or "").lower()
+                    if pos_side and pos_side != target_dir:
+                        continue
+                    oid = str(o.get("id") or info.get("algoId") or info.get("tpslId") or "")
+                    if oid:
+                        await self.cancel_order_safe(
+                            oid, symbol, tpsl=is_tpsl, trigger=is_trigger
+                        )
+                        cancelled += 1
+            except Exception as exc:
+                logger.warning("cancel_symbol_tpsl(%s, kind=%s) failed: %s", symbol, kind, exc)
+
         return cancelled
 
     async def fetch_open_positions(
-        self, symbols: Optional[list[str]] = None
+        self,
+        symbols: Optional[list[str]] = None,
+        raise_on_error: bool = False,
     ) -> list[dict[str, Any]]:
         if not self.settings.has_credentials:
             return []
         try:
-            positions = await self.blofin.fetch_positions(symbols=symbols)
+            positions = await self._paced_private(self.blofin.fetch_positions, symbols=symbols)
             return [
                 p
                 for p in positions
@@ -476,4 +687,6 @@ class BloFinAdapter:
             ]
         except Exception as exc:
             logger.warning("fetch_open_positions failed: %s", exc)
+            if raise_on_error:
+                raise
             return []

@@ -55,12 +55,20 @@ async def lifespan(app: FastAPI):
     market_scanner.start_background_loop()
 
     async def _watcher_loop() -> None:
+        tick = 0
         while True:
+            await asyncio.sleep(10.0)
+            tick += 1
             try:
                 await basket_executor.check_auto_manage_tick()
+                # Reconcile externally closed live legs (SL/TP hits on BloFin) every ~30s
+                # (starts at tick 3 = 30s after boot, never on tick 0 at startup!)
+                if tick % 3 == 0:
+                    closed_n = await basket_executor.reconcile_open_live_legs()
+                    if closed_n:
+                        logger.info("Auto-reconciled %d leg(s) closed on BloFin (SL/TP hit).", closed_n)
             except Exception as exc:
                 logger.warning("Basket auto-manage watcher error: %s", exc)
-            await asyncio.sleep(10.0)
 
     watcher_task = asyncio.create_task(_watcher_loop())
 

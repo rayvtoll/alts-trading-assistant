@@ -142,24 +142,25 @@ class BasketExecutor:
             basket_id=basket_id,
         )
 
-        # Execute all selected legs concurrently
-        await asyncio.gather(
-            *(
-                self._execute_single_leg(
-                    basket_id=basket_id,
-                    leg=leg,
-                    leverage=req.leverage,
-                    sl_pct=req.sl_pct,
-                    auto_tp_enabled=req.auto_tp_enabled,
-                    tp_sl_multiplier=req.tp_sl_multiplier,
-                    entry_mode=req.entry_mode,
-                    chase_timeout=chase_timeout,
-                    chase_drift=chase_drift,
-                    chase_fallback=chase_fallback,
-                )
-                for leg in preview.legs
+        # Stagger leg starts slightly (0.25s apart in live mode) so 5 legs don't slam
+        # BloFin's per-second rate limit simultaneously during leverage/order/poll loops
+        async def _staggered_exec(idx: int, leg: PreviewLeg) -> None:
+            if not self.settings.dry_run and idx > 0:
+                await asyncio.sleep(0.25 * idx)
+            await self._execute_single_leg(
+                basket_id=basket_id,
+                leg=leg,
+                leverage=req.leverage,
+                sl_pct=req.sl_pct,
+                auto_tp_enabled=req.auto_tp_enabled,
+                tp_sl_multiplier=req.tp_sl_multiplier,
+                entry_mode=req.entry_mode,
+                chase_timeout=chase_timeout,
+                chase_drift=chase_drift,
+                chase_fallback=chase_fallback,
             )
-        )
+
+        await asyncio.gather(*(_staggered_exec(i, leg) for i, leg in enumerate(preview.legs)))
 
         # Recompute actual basket totals from filled legs
         b_raw = await self.db.get_basket(basket_id)
@@ -275,6 +276,11 @@ class BasketExecutor:
                 order = await self.adapter.place_market_order(
                     sym, direction, leg.contracts, reduce_only=False
                 )
+                oid = str(order.get("id") or "")
+                if oid and not order.get("average") and hasattr(self.adapter, "fetch_order_fill"):
+                    fill_info = await self.adapter.fetch_order_fill(oid, sym)
+                    if fill_info:
+                        order = fill_info
                 filled_contracts = float(order.get("filled") or order.get("amount") or leg.contracts)
                 avg_price = float(order.get("average") or order.get("price") or leg.price)
                 mode_used = "market"
@@ -445,6 +451,7 @@ class BasketExecutor:
         start_ts = time.time()
         tob = await self.adapter.fetch_top_of_book(symbol)
         anchor_price = tob.bid if direction == "long" else tob.ask
+        first_iter = True
 
         total_filled = 0.0
         weighted_px_sum = 0.0
@@ -459,7 +466,10 @@ class BasketExecutor:
             if remaining < min_c:
                 break
 
-            tob = await self.adapter.fetch_top_of_book(symbol)
+            if first_iter:
+                first_iter = False
+            else:
+                tob = await self.adapter.fetch_top_of_book(symbol)
             desired_px = self.adapter.format_price(
                 symbol, tob.bid if direction == "long" else tob.ask
             )
@@ -566,8 +576,21 @@ class BasketExecutor:
             mkt = await self.adapter.place_market_order(
                 symbol, direction, rem_after, reduce_only=False
             )
+            mkt_oid = str(mkt.get("id") or "")
+            if mkt_oid and not mkt.get("average") and hasattr(self.adapter, "fetch_order_fill"):
+                fill_info = await self.adapter.fetch_order_fill(mkt_oid, symbol)
+                if fill_info:
+                    mkt = fill_info
+            # Fallback to current top-of-book (not stale pre-chase anchor) if exchange omits avg price
+            fallback_px = anchor_price
+            if not mkt.get("average") and not mkt.get("price"):
+                try:
+                    tob_f = await self.adapter.fetch_top_of_book(symbol)
+                    fallback_px = tob_f.ask if direction == "long" else tob_f.bid
+                except Exception:
+                    pass
             m_qty = float(mkt.get("filled") or mkt.get("amount") or rem_after)
-            m_px = float(mkt.get("average") or mkt.get("price") or anchor_price)
+            m_px = float(mkt.get("average") or mkt.get("price") or fallback_px)
             total_filled += m_qty
             weighted_px_sum += m_qty * m_px
             used_fallback = True
@@ -597,6 +620,40 @@ class BasketExecutor:
                 if attempt < retries:
                     await asyncio.sleep(0.6 * attempt)
         return None, last_err
+
+    async def _cancel_leg_sl(self, leg: dict[str, Any]) -> None:
+        """
+        Cancel ONLY this specific leg's stop-loss order so overlapping same-side baskets
+        sharing (symbol, direction) never cancel each other's SLs.
+        - If leg['sl_order_id'] is present: cancel that exact ID (Algo/Trigger book first,
+          then TPSL book fallback if not found on Trigger book).
+        - Only fall back to symbol-wide cancel_symbol_tpsl if sl_order_id is missing AND
+          no other open tracked leg shares (symbol, direction).
+        """
+        sym = leg["symbol"]
+        assert_not_btc(sym, action="cancel_leg_sl")
+        sl_oid = str(leg.get("sl_order_id") or "").strip()
+
+        if sl_oid and not sl_oid.startswith("DRY-"):
+            try:
+                ok = await self.adapter.cancel_order_safe(sl_oid, sym, trigger=True)
+            except TypeError:
+                # Compatibility with simple test mocks lacking `trigger` kwarg
+                ok = await self.adapter.cancel_order_safe(sl_oid, sym, tpsl=True)
+            if ok is False:
+                await self.adapter.cancel_order_safe(sl_oid, sym, tpsl=True)
+            return
+
+        has_sibling = await self.db.has_other_open_leg(sym, leg["direction"], int(leg["id"]))
+        if not has_sibling:
+            await self.adapter.cancel_symbol_tpsl(sym, leg["direction"])
+        else:
+            logger.warning(
+                "Skipped symbol-wide SL sweep on %s (%s) for leg #%s because another open basket shares this symbol+side.",
+                sym,
+                leg["direction"],
+                leg["id"],
+            )
 
     # ------------------------------------------------------------------
     # Active Basket Management (Strictly Tracked Non-BTC Positions)
@@ -674,7 +731,7 @@ class BasketExecutor:
                     },
                 )
             else:
-                await self.adapter.cancel_symbol_tpsl(sym, leg["direction"])
+                await self._cancel_leg_sl(leg)
                 sl_id, err = await self._attach_sl_with_retries(
                     sym, leg["direction"], leg["remaining_contracts"], be_px, retries=3
                 )
@@ -732,9 +789,14 @@ class BasketExecutor:
                 ord_res = await self.adapter.place_market_order(
                     sym, leg["direction"], close_qty, reduce_only=True
                 )
+                ord_oid = str(ord_res.get("id") or "")
+                if ord_oid and not ord_res.get("average") and hasattr(self.adapter, "fetch_order_fill"):
+                    fill_info = await self.adapter.fetch_order_fill(ord_oid, sym)
+                    if fill_info:
+                        ord_res = fill_info
                 exit_px = float(ord_res.get("average") or ord_res.get("price") or exit_px)
                 # Re-anchor SL (and TP if present) to the new remaining quantity
-                await self.adapter.cancel_symbol_tpsl(sym, leg["direction"])
+                await self._cancel_leg_sl(leg)
                 if leg.get("tp_order_id"):
                     await self.adapter.cancel_order_safe(leg["tp_order_id"], sym)
                 if leg.get("sl_price"):
@@ -776,34 +838,211 @@ class BasketExecutor:
         )
         return await self.get_enriched_basket(basket_id)
 
-    async def close_single_leg(self, leg_id: int) -> BasketRecord:
+    async def close_single_leg(
+        self, leg_id: int, close_mode: str = "market"
+    ) -> BasketRecord:
         leg = await self.db.get_leg(leg_id)
         if not leg:
             raise ValueError(f"Leg {leg_id} not found.")
         b = await self.db.get_basket(leg["basket_id"])
         is_dry = bool(b["dry_run"]) if b else self.settings.dry_run
-        await self._close_leg_internal(leg, is_dry=is_dry)
+        await self._close_leg_internal(leg, is_dry=is_dry, close_mode=close_mode)
         await self.db.refresh_basket_status(leg["basket_id"])
         return await self.get_enriched_basket(leg["basket_id"])
 
-    async def close_basket(self, basket_id: int) -> BasketRecord:
+    async def close_basket(
+        self, basket_id: int, close_mode: str = "market"
+    ) -> BasketRecord:
         b = await self.db.get_basket(basket_id)
         if not b:
             raise ValueError(f"Basket {basket_id} not found.")
 
         is_dry = bool(b["dry_run"]) or self.settings.dry_run
-        await asyncio.gather(
-            *(
-                self._close_leg_internal(leg, is_dry=is_dry)
-                for leg in b["legs"]
-                if leg["status"] in ("OPEN", "UNPROTECTED") and leg["remaining_contracts"] > 0
-            )
-        )
+        open_legs = [
+            leg
+            for leg in b["legs"]
+            if leg["status"] in ("OPEN", "UNPROTECTED") and leg["remaining_contracts"] > 0
+        ]
+
+        async def _staggered_close(idx: int, leg: dict[str, Any]) -> None:
+            if not is_dry and idx > 0:
+                await asyncio.sleep(0.25 * idx)
+            await self._close_leg_internal(leg, is_dry=is_dry, close_mode=close_mode)
+
+        await asyncio.gather(*(_staggered_close(i, leg) for i, leg in enumerate(open_legs)))
         await self.db.refresh_basket_status(basket_id)
-        await self.db.log_audit("BASKET_CLOSED", {"basket_id": basket_id}, basket_id=basket_id)
+        await self.db.log_audit(
+            "BASKET_CLOSED",
+            {"basket_id": basket_id, "close_mode": close_mode},
+            basket_id=basket_id,
+        )
         return await self.get_enriched_basket(basket_id)
 
-    async def _close_leg_internal(self, leg: dict[str, Any], is_dry: bool) -> None:
+    async def _run_limit_chase_close(
+        self,
+        symbol: str,
+        direction: str,
+        target_contracts: float,
+        timeout_sec: float,
+        max_drift_pct: float,
+        fallback_market: bool,
+    ) -> tuple[float, float, float, str]:
+        """
+        Close an open position via postOnly maker limit chase:
+          - Closing LONG (reduceOnly sell): rests at best ask, chases lower if ask drops.
+          - Closing SHORT (reduceOnly buy): rests at best bid, chases higher if bid rises.
+        Falls back to reduceOnly market for any remaining qty on timeout/drift.
+        Returns (filled_contracts, avg_exit_px, total_fee_usd, mode_used).
+        """
+        assert_not_btc(symbol, action="limit_chase_close")
+        start_ts = time.time()
+        tob = await self.adapter.fetch_top_of_book(symbol)
+        anchor_price = tob.ask if direction == "long" else tob.bid
+        first_iter = True
+
+        total_filled = 0.0
+        weighted_px_sum = 0.0
+        total_fee = 0.0
+        active_order_id: Optional[str] = None
+        active_price: Optional[float] = None
+        spec = self.adapter.get_market_spec(symbol)
+        min_c = spec.min_contracts if spec else 1.0
+        step = spec.amount_step if spec else min_c
+
+        while time.time() - start_ts < timeout_sec:
+            remaining = round_contracts_down(target_contracts - total_filled, step)
+            if remaining < min_c:
+                break
+
+            if first_iter:
+                first_iter = False
+            else:
+                tob = await self.adapter.fetch_top_of_book(symbol)
+            desired_px = self.adapter.format_price(
+                symbol, tob.ask if direction == "long" else tob.bid
+            )
+
+            # Adverse drift check (price moving against our exit)
+            drift_pct = (
+                ((anchor_price - desired_px) / anchor_price * 100.0)
+                if direction == "long"
+                else ((desired_px - anchor_price) / anchor_price * 100.0)
+            )
+            if drift_pct > max_drift_pct:
+                if active_order_id:
+                    await self.adapter.cancel_order_safe(active_order_id, symbol)
+                    try:
+                        st = await self.adapter.fetch_order_status(active_order_id, symbol)
+                        f_qty = float(st.get("filled") or 0.0)
+                        f_px = float(st.get("average") or active_price or desired_px)
+                        if f_qty > 0:
+                            total_filled += f_qty
+                            weighted_px_sum += f_qty * f_px
+                            total_fee += abs(float((st.get("fee") or {}).get("cost") or 0.0))
+                    except Exception:
+                        pass
+                    active_order_id = None
+                break
+
+            if active_order_id is None:
+                try:
+                    ord_res = await self.adapter.place_post_only_limit(
+                        symbol, direction, remaining, desired_px, reduce_only=True
+                    )
+                    active_order_id = str(ord_res.get("id") or "")
+                    active_price = desired_px
+                except Exception as exc:
+                    logger.debug("postOnly close limit rejected on %s (%s), retrying...", symbol, exc)
+                    await asyncio.sleep(self.settings.chase_poll_sec)
+                    continue
+
+            await asyncio.sleep(self.settings.chase_poll_sec)
+
+            try:
+                st = await self.adapter.fetch_order_status(active_order_id, symbol)
+                status_str = str(st.get("status") or "").lower()
+                f_qty = float(st.get("filled") or 0.0)
+                f_px = float(st.get("average") or active_price or desired_px)
+
+                if status_str in ("closed", "filled"):
+                    total_filled += f_qty
+                    weighted_px_sum += f_qty * f_px
+                    total_fee += abs(float((st.get("fee") or {}).get("cost") or 0.0))
+                    active_order_id = None
+                    active_price = None
+                    break
+                if status_str in ("canceled", "cancelled", "rejected", "expired"):
+                    if f_qty > 0:
+                        total_filled += f_qty
+                        weighted_px_sum += f_qty * f_px
+                        total_fee += abs(float((st.get("fee") or {}).get("cost") or 0.0))
+                    active_order_id = None
+                    active_price = None
+                    continue
+
+                tob_now = await self.adapter.fetch_top_of_book(symbol)
+                new_px = self.adapter.format_price(
+                    symbol, tob_now.ask if direction == "long" else tob_now.bid
+                )
+                moved_away = (
+                    (direction == "long" and new_px < (active_price or float("inf")))
+                    or (direction == "short" and new_px > (active_price or 0.0))
+                )
+                if moved_away:
+                    await self.adapter.cancel_order_safe(active_order_id, symbol)
+                    try:
+                        st2 = await self.adapter.fetch_order_status(active_order_id, symbol)
+                        f_qty2 = float(st2.get("filled") or 0.0)
+                        f_px2 = float(st2.get("average") or active_price or new_px)
+                        if f_qty2 > 0:
+                            total_filled += f_qty2
+                            weighted_px_sum += f_qty2 * f_px2
+                            total_fee += abs(float((st2.get("fee") or {}).get("cost") or 0.0))
+                    except Exception:
+                        pass
+                    active_order_id = None
+                    active_price = None
+            except Exception as exc:
+                logger.warning("Close order poll error on %s: %s", symbol, exc)
+
+        if active_order_id is not None:
+            await self.adapter.cancel_order_safe(active_order_id, symbol)
+            try:
+                st = await self.adapter.fetch_order_status(active_order_id, symbol)
+                f_qty = float(st.get("filled") or 0.0)
+                f_px = float(st.get("average") or active_price or anchor_price)
+                if f_qty > 0:
+                    total_filled += f_qty
+                    weighted_px_sum += f_qty * f_px
+                    total_fee += abs(float((st.get("fee") or {}).get("cost") or 0.0))
+            except Exception:
+                pass
+
+        rem_after = round_contracts_down(target_contracts - total_filled, step)
+        used_fallback = False
+        if rem_after >= min_c and fallback_market:
+            mkt = await self.adapter.place_market_order(
+                symbol, direction, rem_after, reduce_only=True
+            )
+            mkt_oid = str(mkt.get("id") or "")
+            if mkt_oid and not mkt.get("average") and hasattr(self.adapter, "fetch_order_fill"):
+                fill_info = await self.adapter.fetch_order_fill(mkt_oid, symbol)
+                if fill_info:
+                    mkt = fill_info
+            m_qty = float(mkt.get("filled") or mkt.get("amount") or rem_after)
+            m_px = float(mkt.get("average") or mkt.get("price") or anchor_price)
+            total_filled += m_qty
+            weighted_px_sum += m_qty * m_px
+            total_fee += abs(float((mkt.get("fee") or {}).get("cost") or 0.0))
+            used_fallback = True
+
+        avg_px = (weighted_px_sum / total_filled) if total_filled > 0 else anchor_price
+        mode = "limit_chase_close_market_fallback" if used_fallback else "limit_chase_close_maker"
+        return round(total_filled, 6), avg_px, total_fee, mode
+
+    async def _close_leg_internal(
+        self, leg: dict[str, Any], is_dry: bool, close_mode: str = "market"
+    ) -> None:
         sym = leg["symbol"]
         assert_not_btc(sym, action="close_leg")
         rem = float(leg["remaining_contracts"])
@@ -812,31 +1051,284 @@ class BasketExecutor:
 
         try:
             tob = await self.adapter.fetch_top_of_book(sym)
-            exit_px = tob.bid if leg["direction"] == "long" else tob.ask
+            if close_mode == "limit_chase":
+                # Maker exit rests on passive side (ask for long sell, bid for short buy)
+                exit_px = tob.ask if leg["direction"] == "long" else tob.bid
+            else:
+                exit_px = tob.bid if leg["direction"] == "long" else tob.ask
         except Exception:
             exit_px = leg["entry_price"]
 
+        close_fee_usd = 0.0
+        settled_pnl_usd: Optional[float] = None
+        settled_entry_px: Optional[float] = None
+
         if not is_dry:
-            await self.adapter.cancel_symbol_tpsl(sym, leg["direction"])
+            # Cancel resting TP first so it doesn't compete for reduce-only contracts
             if leg.get("tp_order_id"):
                 await self.adapter.cancel_order_safe(leg["tp_order_id"], sym)
-            ord_res = await self.adapter.place_market_order(
-                sym, leg["direction"], rem, reduce_only=True
-            )
-            exit_px = float(ord_res.get("average") or ord_res.get("price") or exit_px)
+
+            if close_mode == "limit_chase":
+                # Keep server-side SL active during the short maker chase, then cancel once closed
+                _, exit_px, close_fee_usd, _ = await self._run_limit_chase_close(
+                    symbol=sym,
+                    direction=leg["direction"],
+                    target_contracts=rem,
+                    timeout_sec=self.settings.chase_timeout_sec,
+                    max_drift_pct=self.settings.chase_max_drift_pct,
+                    fallback_market=self.settings.chase_fallback_market,
+                )
+                await self._cancel_leg_sl(leg)
+            else:
+                await self._cancel_leg_sl(leg)
+                ord_res = await self.adapter.place_market_order(
+                    sym, leg["direction"], rem, reduce_only=True
+                )
+                ord_oid = str(ord_res.get("id") or "")
+                if ord_oid and not ord_res.get("average") and hasattr(self.adapter, "fetch_order_fill"):
+                    fill_info = await self.adapter.fetch_order_fill(ord_oid, sym)
+                    if fill_info:
+                        ord_res = fill_info
+                exit_px = float(ord_res.get("average") or ord_res.get("price") or exit_px)
+                fee_obj = ord_res.get("fee") or {}
+                if fee_obj.get("cost"):
+                    close_fee_usd = abs(float(fee_obj["cost"]))
+
+            # Fetch BloFin's exact settled net realizedPnl (includes entry+exit fees & funding)
+            if hasattr(self.adapter, "fetch_closed_position_pnl"):
+                await asyncio.sleep(0.5)
+                pos_hist = await self.adapter.fetch_closed_position_pnl(
+                    symbol=sym,
+                    direction=leg["direction"],
+                    opened_at_ts=float(leg["opened_at"]),
+                    closed_at_ts=time.time(),
+                )
+                if pos_hist is not None:
+                    settled_pnl_usd = pos_hist["realized_pnl_usd"]
+                    if pos_hist["open_avg_price"] > 0:
+                        settled_entry_px = pos_hist["open_avg_price"]
 
         sign = 1.0 if leg["direction"] == "long" else -1.0
-        realized = sign * (exit_px - leg["entry_price"]) * rem * leg["contract_size"]
-        await self.db.update_leg(
-            leg["id"],
-            {
-                "status": "CLOSED",
-                "remaining_contracts": 0.0,
-                "realized_pnl_usd": round(leg["realized_pnl_usd"] + realized, 2),
-                "closed_at": time.time(),
-            },
-        )
+        if settled_pnl_usd is not None:
+            new_realized = round(settled_pnl_usd, 2)
+        else:
+            gross = sign * (exit_px - leg["entry_price"]) * rem * leg["contract_size"]
+            # Subtract exit fee + estimated entry fee if positions-history unavailable
+            est_open_fee = (
+                (0.0002 if "maker" in str(leg.get("entry_mode_used") or "") else 0.0006)
+                * float(leg["notional_usd"])
+                if not is_dry
+                else 0.0
+            )
+            new_realized = round(leg["realized_pnl_usd"] + gross - close_fee_usd - est_open_fee, 2)
+
+        update_fields: dict[str, Any] = {
+            "status": "CLOSED",
+            "remaining_contracts": 0.0,
+            "realized_pnl_usd": new_realized,
+            "closed_at": time.time(),
+        }
+        if settled_entry_px is not None:
+            update_fields["entry_price"] = settled_entry_px
+
+        await self.db.update_leg(leg["id"], update_fields)
         await self.db.acknowledge_leg_alerts(leg["id"])
+
+    async def reconcile_open_live_legs(self) -> int:
+        """
+        Fail-safe background check: detects any OPEN/UNPROTECTED live leg that is no
+        longer open on BloFin (e.g., SL or TP triggered on the exchange), marks it CLOSED
+        with exact BloFin settled realizedPnl, and cancels any leftover TP/SL order.
+
+        SAFETY INVARIANTS (fail-closed):
+          1. Never runs unless exchange adapter is initialized and `fetch_open_positions(raise_on_error=True)`
+             succeeds cleanly — any network/auth/429 error aborts immediately without touching DB or orders.
+          2. NEVER marks a leg CLOSED or cancels its SL/TP unless BloFin's `positions-history` returns
+             a confirmed matching closed position (`hist is not None`). An open position can NEVER be
+             falsely closed or stripped of its SL/TP.
+          3. Double-checks live positions for that exact symbol before cancelling any resting order.
+        """
+        if not self.settings.has_credentials or self.settings.dry_run:
+            return 0
+        if hasattr(self.adapter, "_initialized") and not getattr(self.adapter, "_initialized"):
+            return 0
+
+        open_baskets = await self.db.list_baskets(include_closed=False)
+        live_open_baskets = [b for b in open_baskets if not bool(b["dry_run"])]
+        if not live_open_baskets:
+            return 0
+
+        now = time.time()
+        candidates = [
+            (b["id"], leg)
+            for b in live_open_baskets
+            for leg in b["legs"]
+            if leg["status"] in ("OPEN", "UNPROTECTED")
+            and float(leg["remaining_contracts"]) > 0
+            and (now - float(leg["opened_at"])) > 15.0  # avoid racing mid-execution entries
+        ]
+        if not candidates:
+            return 0
+
+        # Fail-closed: if fetch_open_positions raises ANY error, abort reconciliation completely!
+        try:
+            try:
+                open_pos = await self.adapter.fetch_open_positions(raise_on_error=True)
+            except TypeError:
+                open_pos = await self.adapter.fetch_open_positions()
+        except Exception as exc:
+            logger.warning("Reconciliation aborted (fetch_open_positions error): %s", exc)
+            return 0
+
+        live_open_keys = {
+            (
+                str(p.get("symbol") or ""),
+                str((p.get("info") or {}).get("positionSide") or p.get("side") or "").lower(),
+            )
+            for p in open_pos
+            if abs(float(p.get("contracts") or 0.0)) > 0
+        }
+
+        auto_closed = 0
+        touched_baskets: set[int] = set()
+
+        for basket_id, leg in candidates:
+            sym = leg["symbol"]
+            direction = leg["direction"].lower()
+            if (sym, direction) in live_open_keys:
+                continue
+
+            # Require positive proof of closure from BloFin's positions-history before touching DB or orders!
+            if not hasattr(self.adapter, "fetch_closed_position_pnl"):
+                continue
+            hist = await self.adapter.fetch_closed_position_pnl(
+                symbol=sym,
+                direction=direction,
+                opened_at_ts=float(leg["opened_at"]),
+                closed_at_ts=None,
+            )
+            if hist is None:
+                logger.warning(
+                    "Reconciliation skipped %s (%s, leg #%d): absent from open positions list, "
+                    "but NO confirmed closed record in BloFin positions-history — refusing to close or cancel SL/TP.",
+                    sym,
+                    direction,
+                    leg["id"],
+                )
+                continue
+
+            # Final per-symbol verification that contracts really are 0 before cancelling any order
+            try:
+                try:
+                    sym_pos = await self.adapter.fetch_open_positions(symbols=[sym], raise_on_error=True)
+                except TypeError:
+                    sym_pos = await self.adapter.fetch_open_positions(symbols=[sym])
+                still_open = any(
+                    str(p.get("symbol") or "") == sym
+                    and str((p.get("info") or {}).get("positionSide") or p.get("side") or "").lower() == direction
+                    and abs(float(p.get("contracts") or 0.0)) > 0
+                    for p in sym_pos
+                )
+                if still_open:
+                    logger.warning(
+                        "Reconciliation aborted for %s (%s, leg #%d): per-symbol re-check showed position STILL OPEN!",
+                        sym,
+                        direction,
+                        leg["id"],
+                    )
+                    continue
+            except Exception as exc:
+                logger.warning("Per-symbol re-check failed for %s: %s — skipping.", sym, exc)
+                continue
+
+            # Confirmed closed on BloFin: cancel any leftover resting TP or SL order for this leg
+            if leg.get("tp_order_id"):
+                await self.adapter.cancel_order_safe(leg["tp_order_id"], sym)
+            await self._cancel_leg_sl(leg)
+
+            settled_pnl = round(hist["realized_pnl_usd"], 2)
+            entry_px = (
+                hist["open_avg_price"]
+                if hist.get("open_avg_price", 0) > 0
+                else float(leg["entry_price"])
+            )
+            closed_ts = (
+                hist["closed_at_ts"]
+                if hist.get("closed_at_ts", 0) > 0
+                else time.time()
+            )
+
+            await self.db.update_leg(
+                leg["id"],
+                {
+                    "status": "CLOSED",
+                    "remaining_contracts": 0.0,
+                    "realized_pnl_usd": settled_pnl,
+                    "entry_price": entry_px,
+                    "closed_at": closed_ts,
+                },
+            )
+            await self.db.acknowledge_leg_alerts(leg["id"])
+            await self.db.log_audit(
+                "LEG_AUTO_CLOSED_EXCHANGE",
+                {
+                    "settled_pnl_usd": settled_pnl,
+                    "close_avg_price": hist.get("close_avg_price"),
+                    "fee_usd": hist.get("fee_usd"),
+                },
+                symbol=sym,
+                basket_id=basket_id,
+            )
+            auto_closed += 1
+            touched_baskets.add(basket_id)
+
+        for bid in touched_baskets:
+            await self.db.refresh_basket_status(bid)
+
+        return auto_closed
+
+    async def sync_live_baskets_with_exchange(self) -> dict[str, int]:
+        """
+        Reconcile live BloFin baskets against /api/v1/account/positions-history:
+        - Detects OPEN live legs that were already closed on BloFin (e.g. SL/TP hit) and marks them CLOSED
+          with exact exchange-settled realizedPnl (and cancels any leftover TP/SL).
+        - Updates historical CLOSED live legs to exact BloFin settled net realizedPnl & openAveragePrice.
+        """
+        if not self.settings.has_credentials or not hasattr(self.adapter, "fetch_closed_position_pnl"):
+            return {"updated_legs": 0, "auto_closed_legs": 0}
+
+        auto_closed_legs = await self.reconcile_open_live_legs()
+
+        baskets = await self.db.list_baskets(include_closed=True)
+        live_baskets = [b for b in baskets if not bool(b["dry_run"])]
+        updated_legs = 0
+
+        for b in live_baskets:
+            basket_changed = False
+            for leg in b["legs"]:
+                if leg["status"] != "CLOSED":
+                    continue
+                hist = await self.adapter.fetch_closed_position_pnl(
+                    symbol=leg["symbol"],
+                    direction=leg["direction"],
+                    opened_at_ts=float(leg["opened_at"]),
+                    closed_at_ts=float(leg["closed_at"]) if leg.get("closed_at") else None,
+                )
+                if hist is not None:
+                    settled_pnl = round(hist["realized_pnl_usd"], 2)
+                    fields: dict[str, Any] = {}
+                    if abs(settled_pnl - float(leg.get("realized_pnl_usd") or 0.0)) >= 0.01:
+                        fields["realized_pnl_usd"] = settled_pnl
+                    if hist["open_avg_price"] > 0 and abs(hist["open_avg_price"] - float(leg["entry_price"])) > 1e-8:
+                        fields["entry_price"] = hist["open_avg_price"]
+                    if fields:
+                        await self.db.update_leg(leg["id"], fields)
+                        updated_legs += 1
+                        basket_changed = True
+            if basket_changed:
+                await self.db.refresh_basket_status(b["id"])
+
+        return {"updated_legs": updated_legs, "auto_closed_legs": auto_closed_legs}
 
     # ------------------------------------------------------------------
     # Auto-BE / Trailing Stop / Auto Scale-50% Watcher
@@ -1026,7 +1518,7 @@ class BasketExecutor:
             )
             return
 
-        await self.adapter.cancel_symbol_tpsl(sym, leg["direction"])
+        await self._cancel_leg_sl(leg)
         sl_id, err = await self._attach_sl_with_retries(sym, leg["direction"], rem, new_sl_px, retries=3)
         if sl_id:
             await self.db.update_leg(
@@ -1084,6 +1576,11 @@ class BasketExecutor:
                 ord_res = await self.adapter.place_market_order(
                     sym, leg["direction"], close_qty, reduce_only=True
                 )
+                ord_oid = str(ord_res.get("id") or "")
+                if ord_oid and not ord_res.get("average") and hasattr(self.adapter, "fetch_order_fill"):
+                    fill_info = await self.adapter.fetch_order_fill(ord_oid, sym)
+                    if fill_info:
+                        ord_res = fill_info
                 exit_px = float(ord_res.get("average") or ord_res.get("price") or cur_px)
                 if leg.get("tp_order_id"):
                     await self.adapter.cancel_order_safe(leg["tp_order_id"], sym)

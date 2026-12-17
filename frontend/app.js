@@ -663,8 +663,8 @@
         $("inp-tp-mult").disabled = !Boolean(st.defaults.auto_tp_enabled);
         state.btcFeed = st.defaults.btc_feed || "binance";
         syncFeedToggleUI();
-        updateLiveSizingSummary();
       }
+      updateLiveSizingSummary();
     } catch (err) {
       console.error("Status error:", err);
     }
@@ -1149,7 +1149,8 @@
                ${autoSelectHtml}
                <button class="btn btn-xs btn-amber" data-basket-be="${b.id}">Move All SLs → BE</button>
                <button class="btn btn-xs" data-basket-scale="${b.id}">Scale Out 50%</button>
-               <button class="btn btn-xs btn-danger" data-basket-close="${b.id}">Close Entire Basket</button>
+               <button class="btn btn-xs btn-active" data-basket-close-limit="${b.id}" title="Close all legs via postOnly maker Limit Chase (0.02% fee -> Market fallback on timeout/drift)">Close Limit</button>
+               <button class="btn btn-xs btn-danger" data-basket-close="${b.id}" title="Close all legs immediately at Market (0.06% taker fee)">Close Market</button>
              </div>`
           : `<span class="pill">CLOSED · ${fmtTime(b.closed_at)}</span>`;
 
@@ -1170,7 +1171,8 @@
             const legActions =
               l.status === "OPEN" || unprot
                 ? `${unprot ? `<button class="btn btn-xs btn-amber" data-retry-sl="${l.id}">Retry SL</button> ` : ""}
-                   <button class="btn btn-xs btn-danger" data-emergency-close-leg="${l.id}">Close</button>`
+                   <button class="btn btn-xs btn-active" data-close-leg-limit="${l.id}" title="Close leg via maker Limit Chase">Limit</button>
+                   <button class="btn btn-xs btn-danger" data-emergency-close-leg="${l.id}" title="Close leg immediately at Market">Mkt</button>`
                 : "--";
 
             return `
@@ -1194,6 +1196,13 @@
           })
           .join("");
 
+        const totalPnl = (b.total_unrealized_pnl_usd || 0) + (b.total_realized_pnl_usd || 0);
+        const totalPnlCls = totalPnl >= 0 ? "pos" : "neg";
+        const pnlHeaderHtml = isOpen
+          ? `<span class="mono ${totalPnlCls}" style="font-weight:700;" title="Combined basket PnL (open unrealized + closed realized)">Total ${fmtUsd(totalPnl, true)}</span>
+             <span class="mono" style="font-size:11px;color:var(--text-muted);">(open <span class="${upnlCls}">${fmtUsd(b.total_unrealized_pnl_usd, true)}</span> · closed <span class="${rpnlCls}">${fmtUsd(b.total_realized_pnl_usd, true)}</span>)</span>`
+          : `<span class="mono ${rpnlCls}" style="font-weight:700;">Total ${fmtUsd(b.total_realized_pnl_usd, true)}</span>`;
+
         return `
           <div class="basket-card ${b.unprotected_count > 0 ? "has-unprotected" : ""}">
             <div class="basket-head">
@@ -1205,12 +1214,7 @@
                 <span class="mono" style="color:var(--text-dim);font-size:11px;">
                   Margin ${fmtUsd(b.total_margin_usd)} · Notional ${fmtUsd(b.total_notional_usd)}
                 </span>
-                ${
-                  isOpen
-                    ? `<span class="mono ${upnlCls}" style="font-weight:700;">uPnL ${fmtUsd(b.total_unrealized_pnl_usd, true)}</span>`
-                    : ""
-                }
-                <span class="mono ${rpnlCls}" style="font-size:11px;">rPnL ${fmtUsd(b.total_realized_pnl_usd, true)}</span>
+                ${pnlHeaderHtml}
                 ${b.note ? `<span style="color:var(--text-muted);font-size:11px;">“${escapeHtml(b.note)}”</span>` : ""}
               </div>
               ${actionBtns}
@@ -1523,6 +1527,21 @@
     });
 
     $("btn-refresh-baskets").addEventListener("click", () => loadBaskets());
+    $("btn-sync-pnl").addEventListener("click", async () => {
+      const btn = $("btn-sync-pnl");
+      btn.disabled = true;
+      btn.textContent = "Syncing…";
+      try {
+        const res = await api("/api/trading/baskets/sync-pnl", { method: "POST" });
+        toast(`Synced BloFin PnL: ${res.updated_legs} updated, ${res.auto_closed_legs} externally closed.`);
+        await Promise.all([loadBaskets(), loadAlerts(), loadStatus()]);
+      } catch (err) {
+        toast(`Sync failed: ${err.message}`, "err");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Sync BloFin PnL";
+      }
+    });
 
     // Delegated actions for Active Baskets & Red Alert Banner
     document.body.addEventListener("click", async (e) => {
@@ -1555,17 +1574,51 @@
         return;
       }
 
+      const closeLimitBtn = e.target.closest("[data-basket-close-limit]");
+      if (closeLimitBtn) {
+        const id = Number(closeLimitBtn.getAttribute("data-basket-close-limit"));
+        if (!window.confirm(`Close ALL open alt legs in Basket #${id} via Limit Chase (0.02% maker → Market fallback)? (Never touches BTC)`)) return;
+        closeLimitBtn.disabled = true;
+        closeLimitBtn.textContent = "Chasing…";
+        try {
+          await api(`/api/trading/baskets/${id}/close?mode=limit_chase`, { method: "POST" });
+          toast(`Basket #${id} closed via Limit Chase.`);
+          await Promise.all([loadBaskets(), loadAlerts(), loadStatus()]);
+        } catch (err) {
+          toast(`Limit close failed: ${err.message}`, "err");
+          closeLimitBtn.disabled = false;
+          closeLimitBtn.textContent = "Close Limit";
+        }
+        return;
+      }
+
       const closeBtn = e.target.closest("[data-basket-close]");
       if (closeBtn) {
         const id = Number(closeBtn.getAttribute("data-basket-close"));
-        if (!window.confirm(`Close ALL open alt legs in Basket #${id}? (Never touches BTC)`)) return;
+        if (!window.confirm(`Close ALL open alt legs in Basket #${id} at MARKET? (Never touches BTC)`)) return;
         closeBtn.disabled = true;
         try {
-          await api(`/api/trading/baskets/${id}/close`, { method: "POST" });
-          toast(`Basket #${id} closed cleanly.`);
+          await api(`/api/trading/baskets/${id}/close?mode=market`, { method: "POST" });
+          toast(`Basket #${id} closed at Market.`);
           await Promise.all([loadBaskets(), loadAlerts(), loadStatus()]);
         } catch (err) {
           toast(`Close basket failed: ${err.message}`, "err");
+        }
+        return;
+      }
+
+      const closeLegLimitBtn = e.target.closest("[data-close-leg-limit]");
+      if (closeLegLimitBtn) {
+        const legId = Number(closeLegLimitBtn.getAttribute("data-close-leg-limit"));
+        if (!window.confirm(`Close leg #${legId} via Limit Chase (maker → Market fallback)?`)) return;
+        closeLegLimitBtn.disabled = true;
+        try {
+          await api(`/api/trading/legs/${legId}/close?mode=limit_chase`, { method: "POST" });
+          toast(`Leg #${legId} closed via Limit Chase.`);
+          await Promise.all([loadBaskets(), loadAlerts(), loadStatus()]);
+        } catch (err) {
+          toast(`Limit close leg failed: ${err.message}`, "err");
+          closeLegLimitBtn.disabled = false;
         }
         return;
       }
@@ -1653,6 +1706,11 @@
     }, 6000);
     setInterval(() => loadScanner(false), 45000);
     setInterval(() => load3fSignal(false), 60000);
+    setInterval(() => {
+      if (document.visibilityState === "visible") {
+        loadStatus();
+      }
+    }, 30000);
   }
 
   document.addEventListener("DOMContentLoaded", boot);

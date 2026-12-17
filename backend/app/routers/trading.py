@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Literal
+
 from fastapi import APIRouter, HTTPException, Query, Request
 
 from app.exchange.base import ForbiddenSymbolError
@@ -57,6 +59,12 @@ async def list_baskets(
     return await executor.list_enriched_baskets(include_closed=include_closed)
 
 
+@router.post("/baskets/sync-pnl")
+async def sync_baskets_pnl(request: Request) -> dict[str, int]:
+    executor = request.app.state.executor
+    return await executor.sync_live_baskets_with_exchange()
+
+
 @router.post("/baskets/{basket_id}/breakeven", response_model=BasketRecord)
 async def move_basket_breakeven(request: Request, basket_id: int) -> BasketRecord:
     executor = request.app.state.executor
@@ -95,10 +103,14 @@ async def update_basket_auto_manage(
 
 
 @router.post("/baskets/{basket_id}/close", response_model=BasketRecord)
-async def close_basket(request: Request, basket_id: int) -> BasketRecord:
+async def close_basket(
+    request: Request,
+    basket_id: int,
+    mode: Literal["market", "limit_chase"] = Query(default="market"),
+) -> BasketRecord:
     executor = request.app.state.executor
     try:
-        return await executor.close_basket(basket_id)
+        return await executor.close_basket(basket_id, close_mode=mode)
     except ForbiddenSymbolError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     except ValueError as exc:
@@ -119,10 +131,14 @@ async def retry_leg_sl(request: Request, leg_id: int) -> BasketLegRecord:
 
 
 @router.post("/legs/{leg_id}/close", response_model=BasketRecord)
-async def close_single_leg(request: Request, leg_id: int) -> BasketRecord:
+async def close_single_leg(
+    request: Request,
+    leg_id: int,
+    mode: Literal["market", "limit_chase"] = Query(default="market"),
+) -> BasketRecord:
     executor = request.app.state.executor
     try:
-        return await executor.close_single_leg(leg_id)
+        return await executor.close_single_leg(leg_id, close_mode=mode)
     except ForbiddenSymbolError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     except ValueError as exc:
