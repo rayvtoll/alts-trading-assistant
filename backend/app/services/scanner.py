@@ -227,8 +227,12 @@ def score_and_rank_tokens(raw_items: list[dict[str, Any]]) -> list[TokenMetrics]
         funding = item["funding_rate_pct"]
         interval_h = item["funding_interval_hours"]
         spread_bps = item["spread_bps"]
+        ret_24h = float(item.get("ret_24h_pct") or 0.0)
+        ret_7d = float(item.get("ret_7d_pct") or 0.0)
+        daily_vol_pct = item.get("daily_vol_pct")
 
         warnings: list[str] = []
+        exclude_reasons: list[str] = []
 
         # Tracking quality score: strongly penalize decoupled/negative-beta tokens
         # so random news pumps don't crowd out genuine BTC-beta movers in Best/Worst 5.
@@ -240,6 +244,9 @@ def score_and_rank_tokens(raw_items: list[dict[str, Any]]) -> list[TokenMetrics]
             decoupled_penalty = -1.6
             if beta < 0.5:
                 warnings.append(f"Low/neg BTC β ({beta:.2f})")
+
+        if beta < 0.45 or r2 < 0.25:
+            exclude_reasons.append(f"Weak BTC tracking (β {beta:.2f}, R² {r2:.2f})")
 
         # Execution & carry health (direction-specific)
         long_carry = 0.0
@@ -254,7 +261,13 @@ def score_and_rank_tokens(raw_items: list[dict[str, Any]]) -> list[TokenMetrics]
             # Normalize funding to 8h equivalent for comparison
             mult = (8.0 / interval_h) if (interval_h and interval_h > 0) else 1.0
             f8 = funding * mult
-            if f8 > 0.04:
+            if abs(f8) > 0.10:
+                # Extreme funding mania (short squeeze or blow-off froth): penalize BOTH sides
+                warnings.append(f"Extreme funding ({funding:+.3f}%)")
+                exclude_reasons.append(f"Extreme funding ({f8:+.2f}%/8h)")
+                long_carry -= 0.9
+                short_carry -= 0.9
+            elif f8 > 0.04:
                 warnings.append(f"High long funding ({funding:+.3f}%)")
                 long_carry -= 0.8
                 short_carry += 0.35
@@ -267,9 +280,31 @@ def score_and_rank_tokens(raw_items: list[dict[str, Any]]) -> list[TokenMetrics]
             warnings.append(f"Wide spread ({spread_bps:.1f} bps)")
             long_carry -= 0.5
             short_carry -= 0.5
+            if spread_bps > 15.0:
+                exclude_reasons.append(f"Wide spread ({spread_bps:.1f} bps > 15)")
+                long_carry -= 0.8
+                short_carry -= 0.8
 
         if r2 < 0.35:
             warnings.append(f"Low BTC R² ({r2:.2f})")
+
+        # Parabolic blow-off & 7%-SL noise guardrails
+        if abs(ret_7d) > 60.0:
+            warnings.append(f"Parabolic 7d ({ret_7d:+.0f}%)")
+            exclude_reasons.append(f"Parabolic 7d ({ret_7d:+.0f}%)")
+        if abs(ret_24h) > 25.0:
+            warnings.append(f"Parabolic 24h ({ret_24h:+.0f}%)")
+            exclude_reasons.append(f"Parabolic 24h ({ret_24h:+.0f}%)")
+        if daily_vol_pct is not None and daily_vol_pct > 12.0:
+            warnings.append(f"High vol ({daily_vol_pct:.1f}%/d)")
+            exclude_reasons.append(f"High daily vol ({daily_vol_pct:.1f}%/d)")
+
+        if len(warnings) >= 3 and not exclude_reasons:
+            exclude_reasons.append(f"{len(warnings)} risk warnings")
+        elif len(warnings) >= 3:
+            exclude_reasons.append(f"{len(warnings)} warnings")
+
+        auto_excluded = len(exclude_reasons) > 0
 
         # Weighted composite mapped to intuitive 0..100 scale
         raw_long = (
@@ -320,16 +355,43 @@ def score_and_rank_tokens(raw_items: list[dict[str, Any]]) -> list[TokenMetrics]
                 funding_rate_pct=round(funding, 4) if funding is not None else None,
                 funding_interval_hours=interval_h,
                 spread_bps=round(spread_bps, 2) if spread_bps is not None else None,
+                daily_vol_pct=round(float(daily_vol_pct), 2) if daily_vol_pct is not None else None,
                 score_long=score_long,
                 score_short=score_short,
                 why_summary=why_summary,
                 warnings=warnings,
+                auto_excluded=auto_excluded,
+                exclude_reasons=exclude_reasons,
                 contract_size=item["contract_size"],
                 min_contracts=item["min_contracts"],
             )
         )
 
     return results
+
+
+def select_auto_basket(
+    tokens: list[TokenMetrics], direction: str, count: int = 5
+) -> list[str]:
+    """
+    Pick up to `count` tokens for auto Best-5 (long) or Worst-5 (short), prioritizing
+    tokens that pass all high-risk eligibility gates (`not auto_excluded`).
+    Falls back to least-warned excluded tokens only if fewer than `count` eligible exist.
+    """
+    score_attr = "score_long" if direction == "long" else "score_short"
+    eligible = sorted(
+        [t for t in tokens if not t.auto_excluded],
+        key=lambda t: getattr(t, score_attr),
+        reverse=True,
+    )
+    picked = [t.symbol for t in eligible[:count]]
+    if len(picked) < count:
+        excluded = sorted(
+            [t for t in tokens if t.auto_excluded],
+            key=lambda t: (len(t.warnings), -getattr(t, score_attr)),
+        )
+        picked.extend(t.symbol for t in excluded[: count - len(picked)])
+    return picked
 
 
 class MarketScanner:
@@ -547,8 +609,10 @@ class MarketScanner:
             # 7d realized volatility from daily log returns (in %)
             recent_c = closes_d[-8:] if len(closes_d) >= 8 else closes_d
             if len(recent_c) >= 3 and np.all(recent_c > 0):
-                daily_std = float(np.std(np.diff(np.log(recent_c)))) * 100.0 * np.sqrt(7.0)
+                daily_vol_1d = float(np.std(np.diff(np.log(recent_c)))) * 100.0
+                daily_std = daily_vol_1d * np.sqrt(7.0)
             else:
+                daily_vol_1d = None
                 daily_std = 10.0
             vol_adj_mom = ret_7d / max(daily_std, 2.0)
 
@@ -578,6 +642,7 @@ class MarketScanner:
                     "funding_rate_pct": fr_pct,
                     "funding_interval_hours": interval_h,
                     "spread_bps": spread_bps,
+                    "daily_vol_pct": daily_vol_1d,
                     "contract_size": spec.contract_size if spec else 1.0,
                     "min_contracts": spec.min_contracts if spec else 1.0,
                 }
@@ -585,10 +650,9 @@ class MarketScanner:
 
         tokens = score_and_rank_tokens(raw_items)
         by_long = sorted(tokens, key=lambda t: t.score_long, reverse=True)
-        by_short = sorted(tokens, key=lambda t: t.score_short, reverse=True)
 
-        best_5 = [t.symbol for t in by_long[: self.settings.default_basket_size]]
-        worst_5 = [t.symbol for t in by_short[: self.settings.default_basket_size]]
+        best_5 = select_auto_basket(tokens, "long", self.settings.default_basket_size)
+        worst_5 = select_auto_basket(tokens, "short", self.settings.default_basket_size)
 
         logger.info(
             "Scanner updated: %d tokens | Best 5: %s | Worst 5: %s",

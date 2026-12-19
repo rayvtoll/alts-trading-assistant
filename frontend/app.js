@@ -30,6 +30,7 @@
     baskets: [],
     alerts: [],
     auditLogs: [],
+    portfolioTp: null,
     lastPreview: null,
   };
 
@@ -819,17 +820,45 @@
     state.userCustomizedSelection = false;
   }
 
-  function getDisplayedTokens() {
+  function getDisplayedSections() {
     if (!state.scanner || !state.scanner.tokens) return [];
     const tokens = [...state.scanner.tokens];
-    if (state.scannerTab === "best") {
-      return tokens.sort((a, b) => b.score_long - a.score_long).slice(0, 5);
+
+    if (state.scannerTab === "best" || state.scannerTab === "worst") {
+      const isBest = state.scannerTab === "best";
+      const autoList = isBest ? (state.scanner.best_5 || []) : (state.scanner.worst_5 || []);
+      const autoSet = new Set(autoList);
+      const scoreKey = isBest ? "score_long" : "score_short";
+      const bySym = new Map(tokens.map((t) => [t.symbol, t]));
+
+      // 1) Auto-selected top 5 (preserving auto-selection order)
+      const topPicked = autoList.map((sym) => bySym.get(sym)).filter(Boolean);
+      // 2) Remaining eligible tokens sorted by directional score desc
+      const otherEligible = tokens
+        .filter((t) => !autoSet.has(t.symbol) && !t.auto_excluded)
+        .sort((a, b) => b[scoreKey] - a[scoreKey]);
+      // 3) Auto-skipped high-risk tokens sorted by fewest warnings, then score desc
+      const skipped = tokens
+        .filter((t) => !autoSet.has(t.symbol) && t.auto_excluded)
+        .sort((a, b) => (a.warnings.length - b.warnings.length) || (b[scoreKey] - a[scoreKey]));
+
+      const sections = [{ label: null, items: topPicked }];
+      if (otherEligible.length) {
+        sections.push({ label: "Other Ranked Candidates · click to toggle", items: otherEligible });
+      }
+      if (skipped.length) {
+        sections.push({ label: "Auto-Skipped High-Risk · manual override", items: skipped });
+      }
+      return sections;
     }
-    if (state.scannerTab === "worst") {
-      return tokens.sort((a, b) => b.score_short - a.score_short).slice(0, 5);
-    }
+
     // All 20 sorted by 7d median volume descending
-    return tokens.sort((a, b) => b.median_7d_volume_usd - a.median_7d_volume_usd);
+    return [
+      {
+        label: null,
+        items: tokens.sort((a, b) => b.median_7d_volume_usd - a.median_7d_volume_usd),
+      },
+    ];
   }
 
   function renderScannerList() {
@@ -844,44 +873,54 @@
       return;
     }
 
-    const list = getDisplayedTokens();
-    const isLong = state.direction === "long";
+    const sections = getDisplayedSections();
+    const isLong = state.scannerTab === "best" ? true : (state.scannerTab === "worst" ? false : state.direction === "long");
 
-    container.innerHTML = list
-      .map((t) => {
-        const checked = state.selectedSymbols.has(t.symbol);
-        const selClass = checked ? (isLong ? "selected-long" : "selected-short") : "";
-        const score = isLong ? t.score_long : t.score_short;
-        const scoreBg = isLong
-          ? "background:var(--green-soft);color:var(--green);"
-          : "background:var(--red-soft);color:var(--red);";
-        const rsCls = t.rs_vs_btc_7d_pct >= 0 ? "pos" : "neg";
-        const warnsHtml = t.warnings.length
-          ? `<div class="token-warns">${t.warnings.map((w) => `<span class="warn-tag">${escapeHtml(w)}</span>`).join("")}</div>`
-          : "";
+    const renderRow = (t) => {
+      const checked = state.selectedSymbols.has(t.symbol);
+      const selClass = checked ? (state.direction === "long" ? "selected-long" : "selected-short") : "";
+      const exclClass = t.auto_excluded ? "auto-excluded" : "";
+      const score = isLong ? t.score_long : t.score_short;
+      const scoreBg = isLong
+        ? "background:var(--green-soft);color:var(--green);"
+        : "background:var(--red-soft);color:var(--red);";
+      const rsCls = t.rs_vs_btc_7d_pct >= 0 ? "pos" : "neg";
+      const warnsHtml = t.warnings.length
+        ? `<div class="token-warns">${t.warnings.map((w) => `<span class="warn-tag">${escapeHtml(w)}</span>`).join("")}</div>`
+        : "";
+      const skipBadge = t.auto_excluded
+        ? `<span class="skip-tag" title="Auto-skipped: ${escapeHtml((t.exclude_reasons || []).join(" · "))}">SKIPPED</span>`
+        : "";
 
-        return `
-          <div class="token-row ${selClass}" data-toggle-sym="${escapeHtml(t.symbol)}">
-            <input type="checkbox" ${checked ? "checked" : ""} data-chk-sym="${escapeHtml(t.symbol)}" />
-            <div>
-              <div class="token-top">
-                <span class="token-sym">${escapeHtml(t.base)}</span>
-                <span class="eco-tag eco-${escapeHtml(t.ecosystem)}">${escapeHtml(t.ecosystem)}</span>
-                <span class="mono" style="font-size:11px;color:var(--text-dim);">${fmtPx(t.price)}</span>
-                <span class="mono" style="font-size:11px;color:var(--text-muted);" title="7-day median daily USD volume">
-                  7dMed ${fmtCompactUsd(t.median_7d_volume_usd)}
-                </span>
-              </div>
-              <div class="token-why mono">${escapeHtml(t.why_summary)}</div>
-              ${warnsHtml}
+      return `
+        <div class="token-row ${selClass} ${exclClass}" data-toggle-sym="${escapeHtml(t.symbol)}">
+          <input type="checkbox" ${checked ? "checked" : ""} data-chk-sym="${escapeHtml(t.symbol)}" />
+          <div>
+            <div class="token-top">
+              <span class="token-sym">${escapeHtml(t.base)}</span>
+              <span class="eco-tag eco-${escapeHtml(t.ecosystem)}">${escapeHtml(t.ecosystem)}</span>
+              ${skipBadge}
+              <span class="mono" style="font-size:11px;color:var(--text-dim);">${fmtPx(t.price)}</span>
+              <span class="mono" style="font-size:11px;color:var(--text-muted);" title="7-day median daily USD volume">
+                7dMed ${fmtCompactUsd(t.median_7d_volume_usd)}
+              </span>
             </div>
-            <div class="token-right mono">
-              <span class="score-badge" style="${scoreBg}">${isLong ? "L" : "S"} ${score.toFixed(0)}</span>
-              <span class="${rsCls}" style="font-size:11px;font-weight:600;">${fmtPct(t.rs_vs_btc_7d_pct)} RS</span>
-              <span style="font-size:10px;color:var(--text-muted);">7d ${fmtPct(t.ret_7d_pct)}</span>
-            </div>
+            <div class="token-why mono">${escapeHtml(t.why_summary)}</div>
+            ${warnsHtml}
           </div>
-        `;
+          <div class="token-right mono">
+            <span class="score-badge" style="${scoreBg}">${isLong ? "L" : "S"} ${score.toFixed(0)}</span>
+            <span class="${rsCls}" style="font-size:11px;font-weight:600;">${fmtPct(t.rs_vs_btc_7d_pct)} RS</span>
+            <span style="font-size:10px;color:var(--text-muted);">7d ${fmtPct(t.ret_7d_pct)}</span>
+          </div>
+        </div>
+      `;
+    };
+
+    container.innerHTML = sections
+      .map((sec) => {
+        const header = sec.label ? `<div class="scanner-divider">${escapeHtml(sec.label)}</div>` : "";
+        return header + sec.items.map(renderRow).join("");
       })
       .join("");
 
@@ -1066,6 +1105,86 @@
   // =========================================================================
   // Active Baskets, History & Audit Log
   // =========================================================================
+  async function loadPortfolioTp() {
+    try {
+      state.portfolioTp = await api("/api/trading/portfolio-tp");
+      renderPortfolioTpBar();
+    } catch (err) {
+      console.error("Portfolio TP fetch error:", err);
+    }
+  }
+
+  async function savePortfolioTp(patch) {
+    try {
+      state.portfolioTp = await api("/api/trading/portfolio-tp", {
+        method: "POST",
+        body: JSON.stringify(patch),
+      });
+      renderPortfolioTpBar();
+      const s = state.portfolioTp;
+      if (patch.enabled !== undefined) {
+        toast(
+          s.enabled
+            ? `Auto Limit-Close ARMED at +${s.target_pct}% equity (${fmtUsd(s.target_usd, true)}).`
+            : "Auto Limit-Close disarmed.",
+          "ok"
+        );
+      } else {
+        toast(`Auto Limit-Close target updated to +${s.target_pct}% (${fmtUsd(s.target_usd, true)}).`);
+      }
+    } catch (err) {
+      toast(`Failed updating Auto Limit-Close: ${err.message}`, "err");
+      await loadPortfolioTp();
+    }
+  }
+
+  function renderPortfolioTpBar() {
+    const s = state.portfolioTp;
+    const bar = $("portfolio-tp-bar");
+    if (!s || !bar) return;
+
+    bar.classList.toggle("armed", Boolean(s.enabled));
+    $("chk-portfolio-tp-enabled").checked = Boolean(s.enabled);
+    $("chk-portfolio-tp-disarm").checked = Boolean(s.auto_disarm);
+
+    const inp = $("inp-portfolio-tp-pct");
+    if (document.activeElement !== inp) {
+      inp.value = String(s.target_pct);
+    }
+
+    $("ptp-target-usd").textContent =
+      s.equity_usdt > 0 ? `(≈ ${fmtUsd(s.target_usd, true)} of ${fmtUsd(s.equity_usdt)})` : "(--)";
+
+    const prog = $("ptp-progress");
+    const tracked = Array.isArray(s.tracked_basket_ids) ? s.tracked_basket_ids : [];
+    if (s.open_baskets_count > 0 || (s.enabled && tracked.length > 0)) {
+      const cls = s.combined_net_pnl_usd >= 0 ? "pos" : "neg";
+      const pctSign = s.combined_net_pnl_pct >= 0 ? "+" : "";
+      const scopeLabel =
+        s.enabled && tracked.length > 0
+          ? `Tracked (${tracked.map((id) => `#${id}`).join(", ")})`
+          : `Open Net (${s.open_baskets_count})`;
+      prog.innerHTML =
+        `${scopeLabel}: <strong class="${cls}">${fmtUsd(s.combined_net_pnl_usd, true)}</strong> ` +
+        `<span class="${cls}">(${pctSign}${s.combined_net_pnl_pct.toFixed(2)}%)</span> ` +
+        `<span style="color:var(--text-muted);">/ ${fmtUsd(s.target_usd, true)}</span>`;
+    } else {
+      prog.innerHTML = `<span style="color:var(--text-muted);">No open baskets</span>`;
+    }
+
+    const pill = $("ptp-state-pill");
+    if (s.in_progress) {
+      pill.className = "pill pill-amber";
+      pill.textContent = "CLOSING…";
+    } else if (s.enabled) {
+      pill.className = "pill pill-green";
+      pill.textContent = "ARMED";
+    } else {
+      pill.className = "pill";
+      pill.textContent = "OFF";
+    }
+  }
+
   async function loadBaskets() {
     try {
       state.baskets = await api("/api/trading/baskets?include_closed=true");
@@ -1073,6 +1192,7 @@
         state.auditLogs = await api("/api/trading/audit?limit=50");
       }
       renderBottomPanel();
+      await loadPortfolioTp();
     } catch (err) {
       console.error("Baskets fetch error:", err);
     }
@@ -1293,6 +1413,30 @@
 
     // Live per-basket Auto-Manage mode switcher
     document.body.addEventListener("change", async (e) => {
+      if (e.target && e.target.id === "chk-portfolio-tp-enabled") {
+        const val = parseFloat($("inp-portfolio-tp-pct").value);
+        const patch = { enabled: e.target.checked };
+        if (Number.isFinite(val) && val > 0 && val <= 50) {
+          patch.target_pct = val;
+        }
+        await savePortfolioTp(patch);
+        return;
+      }
+      if (e.target && e.target.id === "chk-portfolio-tp-disarm") {
+        await savePortfolioTp({ auto_disarm: e.target.checked });
+        return;
+      }
+      if (e.target && e.target.id === "inp-portfolio-tp-pct") {
+        const val = parseFloat(e.target.value);
+        if (!Number.isFinite(val) || val <= 0 || val > 50) {
+          toast("Target % must be between 0.05 and 50.", "err");
+          renderPortfolioTpBar();
+          return;
+        }
+        await savePortfolioTp({ target_pct: val });
+        return;
+      }
+
       const sel = e.target.closest("[data-basket-auto]");
       if (!sel) return;
       const bid = Number(sel.getAttribute("data-basket-auto"));

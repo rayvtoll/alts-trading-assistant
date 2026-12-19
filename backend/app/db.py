@@ -89,6 +89,12 @@ CREATE TABLE IF NOT EXISTS audit_log (
     details TEXT NOT NULL,
     created_at REAL NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS app_settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at REAL NOT NULL
+);
 """
 
 
@@ -410,3 +416,37 @@ class Database:
             "SELECT * FROM audit_log ORDER BY created_at DESC LIMIT ?", (limit,)
         )
         return [dict(r) for r in await cur.fetchall()]
+
+    # ------------------------------------------------------------------
+    # Persistent App Settings (JSON key-value)
+    # ------------------------------------------------------------------
+
+    async def get_app_setting(
+        self, key: str, default: Optional[dict[str, Any]] = None
+    ) -> dict[str, Any]:
+        cur = await self.conn.execute(
+            "SELECT value FROM app_settings WHERE key = ?", (key,)
+        )
+        row = await cur.fetchone()
+        if not row:
+            return dict(default) if default is not None else {}
+        try:
+            parsed = json.loads(row["value"])
+            if isinstance(parsed, dict):
+                merged = dict(default) if default is not None else {}
+                merged.update(parsed)
+                return merged
+        except Exception:
+            pass
+        return dict(default) if default is not None else {}
+
+    async def set_app_setting(self, key: str, value: dict[str, Any]) -> None:
+        await self.conn.execute(
+            """
+            INSERT INTO app_settings (key, value, updated_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+            """,
+            (key, json.dumps(value, default=str), time.time()),
+        )
+        await self.conn.commit()

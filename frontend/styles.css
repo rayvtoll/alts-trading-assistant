@@ -387,6 +387,81 @@ html, body {
   gap: 8px;
 }
 
+.portfolio-tp-bar {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--border);
+  background: rgba(15, 23, 42, 0.55);
+  font-size: 12px;
+  transition: background 0.18s ease, border-color 0.18s ease;
+}
+
+.portfolio-tp-bar.armed {
+  background: rgba(16, 185, 129, 0.08);
+  border-bottom-color: rgba(16, 185, 129, 0.35);
+}
+
+.ptp-toggle,
+.ptp-subtoggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.ptp-toggle input,
+.ptp-subtoggle input {
+  accent-color: #10b981;
+  cursor: pointer;
+}
+
+.ptp-label {
+  font-weight: 700;
+  color: var(--text-main);
+}
+
+.ptp-subtoggle {
+  color: var(--text-dim);
+  font-size: 11px;
+}
+
+.ptp-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ptp-dim {
+  color: var(--text-dim);
+  font-size: 11px;
+}
+
+.ptp-input {
+  width: 68px;
+  padding: 3px 6px;
+  border-radius: 6px;
+  border: 1px solid var(--border-bright);
+  background: var(--bg-elev);
+  color: var(--text-main);
+  font-size: 12px;
+  text-align: right;
+}
+
+.ptp-target {
+  font-size: 11px;
+  color: var(--text-dim);
+}
+
+.ptp-progress {
+  margin-left: auto;
+  font-size: 12px;
+  color: var(--text-dim);
+}
+
 /* ==================== BUTTONS & CONTROLS ==================== */
 .btn {
   display: inline-flex;
@@ -692,6 +767,48 @@ html, body {
 .token-row.selected-short {
   border-color: var(--red-border);
   background: rgba(244, 63, 94, 0.06);
+}
+
+.token-row.auto-excluded {
+  opacity: 0.68;
+  border-style: dashed;
+}
+
+.token-row.auto-excluded:hover,
+.token-row.auto-excluded.selected-long,
+.token-row.auto-excluded.selected-short {
+  opacity: 1;
+}
+
+.scanner-divider {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+  margin: 6px 2px 2px;
+  user-select: none;
+}
+
+.scanner-divider::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--border);
+}
+
+.skip-tag {
+  font-size: 9px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  background: rgba(244, 63, 94, 0.14);
+  color: #fda4af;
+  border: 1px solid rgba(244, 63, 94, 0.35);
 }
 
 .token-row input[type="checkbox"] {

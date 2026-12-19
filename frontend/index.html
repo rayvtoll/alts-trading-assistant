@@ -287,6 +287,26 @@
           <button id="btn-refresh-baskets" class="btn btn-xs">Refresh</button>
         </div>
       </div>
+      <div id="portfolio-tp-bar" class="portfolio-tp-bar">
+        <label class="ptp-toggle" title="Automatically limit-close ALL currently open/partial alt baskets via 40s postOnly Limit Chase when combined net PnL reaches target % of live equity (never touches BTC)">
+          <input type="checkbox" id="chk-portfolio-tp-enabled" />
+          <span class="ptp-label">Auto Limit-Close All Open</span>
+        </label>
+        <div class="ptp-field">
+          <span class="ptp-dim">Target</span>
+          <input type="number" id="inp-portfolio-tp-pct" class="ptp-input mono" min="0.05" max="50" step="0.05" value="0.2" />
+          <span class="ptp-dim">% eq</span>
+          <span id="ptp-target-usd" class="mono ptp-target">(--)</span>
+        </div>
+        <label class="ptp-subtoggle" title="Automatically turn OFF once triggered so it won't fire unexpectedly on future baskets">
+          <input type="checkbox" id="chk-portfolio-tp-disarm" checked />
+          <span>Auto-disarm</span>
+        </label>
+        <div class="ptp-progress mono" id="ptp-progress" title="Sum of open baskets' Total PnL minus estimated 0.02% maker exit fee vs live equity target">
+          Open Net: --
+        </div>
+        <span id="ptp-state-pill" class="pill">OFF</span>
+      </div>
       <div id="baskets-container" class="baskets-wrap">
         <div class="empty-state">No open alt baskets yet. Spot a BTC deviation/reclaim on the 90% FRVP and execute your selected 5 alts above.</div>
       </div>

@@ -13,9 +13,11 @@ from app.models import (
     BasketLegRecord,
     BasketRecord,
     ExecuteBasketRequest,
+    PortfolioTPStatus,
     SizingPreviewRequest,
     SizingPreviewResponse,
     UpdateAutoManageRequest,
+    UpdatePortfolioTPRequest,
 )
 
 router = APIRouter(prefix="/api/trading", tags=["trading"])
@@ -63,6 +65,20 @@ async def list_baskets(
 async def sync_baskets_pnl(request: Request) -> dict[str, int]:
     executor = request.app.state.executor
     return await executor.sync_live_baskets_with_exchange()
+
+
+@router.get("/portfolio-tp", response_model=PortfolioTPStatus)
+async def get_portfolio_tp(request: Request) -> PortfolioTPStatus:
+    executor = request.app.state.executor
+    return await executor.get_portfolio_tp_status()
+
+
+@router.post("/portfolio-tp", response_model=PortfolioTPStatus)
+async def update_portfolio_tp(
+    request: Request, body: UpdatePortfolioTPRequest
+) -> PortfolioTPStatus:
+    executor = request.app.state.executor
+    return await executor.update_portfolio_tp_config(body)
 
 
 @router.post("/baskets/{basket_id}/breakeven", response_model=BasketRecord)

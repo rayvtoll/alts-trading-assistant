@@ -15,8 +15,10 @@ from app.models import (
     BasketLegRecord,
     BasketRecord,
     ExecuteBasketRequest,
+    PortfolioTPStatus,
     PreviewLeg,
     SizingPreviewResponse,
+    UpdatePortfolioTPRequest,
 )
 from app.services.scanner import MarketScanner
 from app.services.sizing import build_basket_preview, compute_sl_tp_prices, round_contracts_down
@@ -24,6 +26,16 @@ from app.services.sizing import build_basket_preview, compute_sl_tp_prices, roun
 logger = logging.getLogger(__name__)
 
 BE_FEE_BUFFER_PCT = 0.0010  # 0.10% buffer beyond entry so BE covers round-trip fees
+MAKER_EXIT_FEE_RATE = 0.0002  # 0.02% BloFin maker fee estimate for net portfolio TP check
+PORTFOLIO_TP_SETTING_KEY = "portfolio_tp"
+DEFAULT_PORTFOLIO_TP: dict[str, Any] = {
+    "enabled": False,
+    "target_pct": 0.2,
+    "auto_disarm": True,
+    "tracked_basket_ids": [],
+    "last_triggered_at": None,
+    "last_trigger_pnl_usd": None,
+}
 
 
 class BasketExecutor:
@@ -38,6 +50,9 @@ class BasketExecutor:
         self.db = db
         self.scanner = scanner
         self.settings = settings
+        self._portfolio_tp_lock = asyncio.Lock()
+        self._portfolio_tp_in_progress = False
+        self._cached_equity: tuple[float, str, float] = (0.0, "dry_run_default", 0.0)
 
     # ------------------------------------------------------------------
     # Preview
@@ -457,6 +472,9 @@ class BasketExecutor:
         weighted_px_sum = 0.0
         active_order_id: Optional[str] = None
         active_price: Optional[float] = None
+        behind_since: Optional[float] = None
+        requote_thresh_pct = getattr(self.settings, "chase_requote_threshold_pct", 0.03)
+        stale_requote_sec = getattr(self.settings, "chase_stale_requote_sec", 4.5)
         spec = self.adapter.get_market_spec(symbol)
         min_c = spec.min_contracts if spec else 1.0
         step = spec.amount_step if spec else min_c
@@ -468,7 +486,7 @@ class BasketExecutor:
 
             if first_iter:
                 first_iter = False
-            else:
+            elif active_order_id is None:
                 tob = await self.adapter.fetch_top_of_book(symbol)
             desired_px = self.adapter.format_price(
                 symbol, tob.bid if direction == "long" else tob.ask
@@ -493,9 +511,11 @@ class BasketExecutor:
                     except Exception:
                         pass
                     active_order_id = None
+                    active_price = None
+                    behind_since = None
                 break
 
-            # Place or re-quote if top-of-book moved
+            # Place or re-quote if no active resting order
             if active_order_id is None:
                 try:
                     ord_res = await self.adapter.place_post_only_limit(
@@ -503,9 +523,10 @@ class BasketExecutor:
                     )
                     active_order_id = str(ord_res.get("id") or "")
                     active_price = desired_px
+                    behind_since = None
                 except Exception as exc:
                     logger.debug("postOnly limit rejected on %s (%s), retrying...", symbol, exc)
-                    await asyncio.sleep(self.settings.chase_poll_sec)
+                    await asyncio.sleep(min(0.4, self.settings.chase_poll_sec))
                     continue
 
             await asyncio.sleep(self.settings.chase_poll_sec)
@@ -522,6 +543,7 @@ class BasketExecutor:
                     weighted_px_sum += f_qty * f_px
                     active_order_id = None
                     active_price = None
+                    behind_since = None
                     break
                 if status_str in ("canceled", "cancelled", "rejected", "expired"):
                     if f_qty > 0:
@@ -529,30 +551,43 @@ class BasketExecutor:
                         weighted_px_sum += f_qty * f_px
                     active_order_id = None
                     active_price = None
+                    behind_since = None
                     continue
 
                 # Still open: check if top-of-book moved away from our resting price
-                tob_now = await self.adapter.fetch_top_of_book(symbol)
+                tob = await self.adapter.fetch_top_of_book(symbol)
                 new_px = self.adapter.format_price(
-                    symbol, tob_now.bid if direction == "long" else tob_now.ask
+                    symbol, tob.bid if direction == "long" else tob.ask
                 )
-                moved_away = (
-                    (direction == "long" and new_px > (active_price or 0.0))
-                    or (direction == "short" and new_px < (active_price or float("inf")))
+                away_pct = (
+                    ((new_px - active_price) / active_price * 100.0)
+                    if (direction == "long" and active_price)
+                    else (((active_price - new_px) / active_price * 100.0) if active_price else 0.0)
                 )
-                if moved_away:
-                    await self.adapter.cancel_order_safe(active_order_id, symbol)
-                    try:
-                        st2 = await self.adapter.fetch_order_status(active_order_id, symbol)
-                        f_qty2 = float(st2.get("filled") or 0.0)
-                        f_px2 = float(st2.get("average") or active_price or new_px)
-                        if f_qty2 > 0:
-                            total_filled += f_qty2
-                            weighted_px_sum += f_qty2 * f_px2
-                    except Exception:
-                        pass
-                    active_order_id = None
-                    active_price = None
+                if away_pct > 0:
+                    now_t = time.time()
+                    if behind_since is None:
+                        behind_since = now_t
+                    should_requote = (
+                        away_pct >= requote_thresh_pct
+                        or (now_t - behind_since) >= stale_requote_sec
+                    )
+                    if should_requote:
+                        await self.adapter.cancel_order_safe(active_order_id, symbol)
+                        try:
+                            st2 = await self.adapter.fetch_order_status(active_order_id, symbol)
+                            f_qty2 = float(st2.get("filled") or 0.0)
+                            f_px2 = float(st2.get("average") or active_price or new_px)
+                            if f_qty2 > 0:
+                                total_filled += f_qty2
+                                weighted_px_sum += f_qty2 * f_px2
+                        except Exception:
+                            pass
+                        active_order_id = None
+                        active_price = None
+                        behind_since = None
+                else:
+                    behind_since = None
             except Exception as exc:
                 logger.warning("Order poll error on %s: %s", symbol, exc)
 
@@ -905,6 +940,9 @@ class BasketExecutor:
         total_fee = 0.0
         active_order_id: Optional[str] = None
         active_price: Optional[float] = None
+        behind_since: Optional[float] = None
+        requote_thresh_pct = getattr(self.settings, "chase_requote_threshold_pct", 0.03)
+        stale_requote_sec = getattr(self.settings, "chase_stale_requote_sec", 4.5)
         spec = self.adapter.get_market_spec(symbol)
         min_c = spec.min_contracts if spec else 1.0
         step = spec.amount_step if spec else min_c
@@ -916,7 +954,7 @@ class BasketExecutor:
 
             if first_iter:
                 first_iter = False
-            else:
+            elif active_order_id is None:
                 tob = await self.adapter.fetch_top_of_book(symbol)
             desired_px = self.adapter.format_price(
                 symbol, tob.ask if direction == "long" else tob.bid
@@ -942,6 +980,8 @@ class BasketExecutor:
                     except Exception:
                         pass
                     active_order_id = None
+                    active_price = None
+                    behind_since = None
                 break
 
             if active_order_id is None:
@@ -951,9 +991,10 @@ class BasketExecutor:
                     )
                     active_order_id = str(ord_res.get("id") or "")
                     active_price = desired_px
+                    behind_since = None
                 except Exception as exc:
                     logger.debug("postOnly close limit rejected on %s (%s), retrying...", symbol, exc)
-                    await asyncio.sleep(self.settings.chase_poll_sec)
+                    await asyncio.sleep(min(0.4, self.settings.chase_poll_sec))
                     continue
 
             await asyncio.sleep(self.settings.chase_poll_sec)
@@ -970,6 +1011,7 @@ class BasketExecutor:
                     total_fee += abs(float((st.get("fee") or {}).get("cost") or 0.0))
                     active_order_id = None
                     active_price = None
+                    behind_since = None
                     break
                 if status_str in ("canceled", "cancelled", "rejected", "expired"):
                     if f_qty > 0:
@@ -978,30 +1020,43 @@ class BasketExecutor:
                         total_fee += abs(float((st.get("fee") or {}).get("cost") or 0.0))
                     active_order_id = None
                     active_price = None
+                    behind_since = None
                     continue
 
-                tob_now = await self.adapter.fetch_top_of_book(symbol)
+                tob = await self.adapter.fetch_top_of_book(symbol)
                 new_px = self.adapter.format_price(
-                    symbol, tob_now.ask if direction == "long" else tob_now.bid
+                    symbol, tob.ask if direction == "long" else tob.bid
                 )
-                moved_away = (
-                    (direction == "long" and new_px < (active_price or float("inf")))
-                    or (direction == "short" and new_px > (active_price or 0.0))
+                away_pct = (
+                    ((active_price - new_px) / active_price * 100.0)
+                    if (direction == "long" and active_price)
+                    else (((new_px - active_price) / active_price * 100.0) if active_price else 0.0)
                 )
-                if moved_away:
-                    await self.adapter.cancel_order_safe(active_order_id, symbol)
-                    try:
-                        st2 = await self.adapter.fetch_order_status(active_order_id, symbol)
-                        f_qty2 = float(st2.get("filled") or 0.0)
-                        f_px2 = float(st2.get("average") or active_price or new_px)
-                        if f_qty2 > 0:
-                            total_filled += f_qty2
-                            weighted_px_sum += f_qty2 * f_px2
-                            total_fee += abs(float((st2.get("fee") or {}).get("cost") or 0.0))
-                    except Exception:
-                        pass
-                    active_order_id = None
-                    active_price = None
+                if away_pct > 0:
+                    now_t = time.time()
+                    if behind_since is None:
+                        behind_since = now_t
+                    should_requote = (
+                        away_pct >= requote_thresh_pct
+                        or (now_t - behind_since) >= stale_requote_sec
+                    )
+                    if should_requote:
+                        await self.adapter.cancel_order_safe(active_order_id, symbol)
+                        try:
+                            st2 = await self.adapter.fetch_order_status(active_order_id, symbol)
+                            f_qty2 = float(st2.get("filled") or 0.0)
+                            f_px2 = float(st2.get("average") or active_price or new_px)
+                            if f_qty2 > 0:
+                                total_filled += f_qty2
+                                weighted_px_sum += f_qty2 * f_px2
+                                total_fee += abs(float((st2.get("fee") or {}).get("cost") or 0.0))
+                        except Exception:
+                            pass
+                        active_order_id = None
+                        active_price = None
+                        behind_since = None
+                else:
+                    behind_since = None
             except Exception as exc:
                 logger.warning("Close order poll error on %s: %s", symbol, exc)
 
@@ -1752,3 +1807,248 @@ class BasketExecutor:
             closed_at=b["closed_at"],
             legs=hydrated_legs,
         )
+
+    # ------------------------------------------------------------------
+    # Portfolio-Wide Auto Limit-Close TP (Combined Open Baskets vs Live Equity)
+    # ------------------------------------------------------------------
+
+    async def _get_equity_cached(self, max_age_sec: float = 20.0) -> tuple[float, str]:
+        eq, src, ts = self._cached_equity
+        if eq > 0 and (time.monotonic() - ts) < max_age_sec:
+            return eq, src
+        eq, src = await self.adapter.fetch_account_equity_usdt()
+        self._cached_equity = (eq, src, time.monotonic())
+        return eq, src
+
+    async def get_portfolio_tp_config(self) -> dict[str, Any]:
+        cfg = await self.db.get_app_setting(PORTFOLIO_TP_SETTING_KEY, DEFAULT_PORTFOLIO_TP)
+        raw_ids = cfg.get("tracked_basket_ids") or []
+        cfg["tracked_basket_ids"] = sorted({int(x) for x in raw_ids})
+        return cfg
+
+    async def update_portfolio_tp_config(
+        self, req: UpdatePortfolioTPRequest
+    ) -> PortfolioTPStatus:
+        cfg = await self.get_portfolio_tp_config()
+        was_enabled = bool(cfg.get("enabled", False))
+        if req.enabled is not None:
+            cfg["enabled"] = bool(req.enabled)
+        if req.target_pct is not None:
+            cfg["target_pct"] = round(float(req.target_pct), 4)
+        if req.auto_disarm is not None:
+            cfg["auto_disarm"] = bool(req.auto_disarm)
+
+        now_enabled = bool(cfg.get("enabled", False))
+        if not was_enabled and now_enabled:
+            # Snapshot all currently open/partial baskets at arm time
+            open_raw = await self.db.list_baskets(include_closed=False)
+            cfg["tracked_basket_ids"] = sorted({int(b["id"]) for b in open_raw})
+        elif was_enabled and not now_enabled:
+            # Disarmed: reset tracked set so next arm starts fresh
+            cfg["tracked_basket_ids"] = []
+
+        await self.db.set_app_setting(PORTFOLIO_TP_SETTING_KEY, cfg)
+        await self.db.log_audit("PORTFOLIO_TP_UPDATED", cfg)
+        return await self.get_portfolio_tp_status()
+
+    async def _resolve_tracked_baskets(
+        self, cfg: dict[str, Any]
+    ) -> tuple[list[BasketRecord], list[BasketRecord], list[int]]:
+        """
+        Return (scoped_baskets, open_baskets_in_scope, tracked_ids).
+        - When armed: includes ALL tracked_basket_ids (even if one later closed via SL/TP)
+          PLUS any newly opened basket (automatically appended & persisted to tracked_basket_ids).
+        - When disarmed: returns currently open/partial baskets for live preview.
+        """
+        enabled = bool(cfg.get("enabled", False))
+        tracked_ids: list[int] = list(cfg.get("tracked_basket_ids") or [])
+
+        if not enabled:
+            open_baskets = await self.list_enriched_baskets(include_closed=False)
+            return open_baskets, open_baskets, []
+
+        all_baskets = await self.list_enriched_baskets(include_closed=True)
+        by_id = {b.id: b for b in all_baskets}
+        open_now_ids = {b.id for b in all_baskets if b.status != "CLOSED"}
+
+        # Keep existing tracked baskets (including any that already closed via SL/TP)
+        # AND auto-include any newly opened baskets while armed.
+        merged_ids = sorted((set(tracked_ids) & set(by_id.keys())) | open_now_ids)
+        if merged_ids != tracked_ids:
+            cfg["tracked_basket_ids"] = merged_ids
+            await self.db.set_app_setting(PORTFOLIO_TP_SETTING_KEY, cfg)
+            tracked_ids = merged_ids
+
+        scoped = [by_id[bid] for bid in tracked_ids if bid in by_id]
+        open_in_scope = [b for b in scoped if b.status != "CLOSED"]
+        return scoped, open_in_scope, tracked_ids
+
+    async def get_portfolio_tp_status(
+        self,
+        scoped_baskets: Optional[list[BasketRecord]] = None,
+        open_in_scope: Optional[list[BasketRecord]] = None,
+        tracked_ids: Optional[list[int]] = None,
+        fresh_equity: bool = False,
+    ) -> PortfolioTPStatus:
+        cfg = await self.get_portfolio_tp_config()
+        if scoped_baskets is None or open_in_scope is None or tracked_ids is None:
+            scoped_baskets, open_in_scope, tracked_ids = await self._resolve_tracked_baskets(cfg)
+
+        eq, eq_src = await self._get_equity_cached(max_age_sec=0.0 if fresh_equity else 20.0)
+        target_pct = float(cfg.get("target_pct", 0.2))
+        target_usd = round(eq * (target_pct / 100.0), 2) if eq > 0 else 0.0
+
+        gross_pnl = 0.0
+        est_exit_fee = 0.0
+        for b in scoped_baskets:
+            gross_pnl += float(b.total_unrealized_pnl_usd or 0.0) + float(b.total_realized_pnl_usd or 0.0)
+            if b.status != "CLOSED":
+                for l in b.legs:
+                    if l.status in ("OPEN", "UNPROTECTED") and l.remaining_contracts > 0:
+                        px = float(l.current_price or l.entry_price or 0.0)
+                        rem_notional = l.remaining_contracts * l.contract_size * px
+                        est_exit_fee += rem_notional * MAKER_EXIT_FEE_RATE
+
+        net_pnl = round(gross_pnl - est_exit_fee, 2)
+        net_pnl_pct = round((net_pnl / eq) * 100.0, 4) if eq > 0 else 0.0
+
+        return PortfolioTPStatus(
+            enabled=bool(cfg.get("enabled", False)),
+            target_pct=target_pct,
+            auto_disarm=bool(cfg.get("auto_disarm", True)),
+            tracked_basket_ids=tracked_ids,
+            last_triggered_at=cfg.get("last_triggered_at"),
+            last_trigger_pnl_usd=cfg.get("last_trigger_pnl_usd"),
+            equity_usdt=round(eq, 2),
+            equity_source=eq_src,
+            target_usd=target_usd,
+            open_baskets_count=len(open_in_scope),
+            combined_gross_pnl_usd=round(gross_pnl, 2),
+            est_exit_fee_usd=round(est_exit_fee, 2),
+            combined_net_pnl_usd=net_pnl,
+            combined_net_pnl_pct=net_pnl_pct,
+            in_progress=self._portfolio_tp_in_progress,
+        )
+
+    async def check_portfolio_tp_tick(self) -> int:
+        """
+        Check if combined Total PnL across the tracked basket group (locked when armed +
+        any newly opened baskets, keeping already-closed tracked baskets in the PnL sum
+        so an SL'd basket can never falsely trigger a close of remaining open baskets)
+        net of est. 0.02% maker exit fee >= target_pct of live account equity.
+        If so, close all still-open tracked alt baskets via 40s post_only limit_chase.
+        """
+        if self._portfolio_tp_in_progress:
+            return 0
+        cfg = await self.get_portfolio_tp_config()
+        if not cfg.get("enabled", False):
+            return 0
+
+        async with self._portfolio_tp_lock:
+            if self._portfolio_tp_in_progress:
+                return 0
+            cfg = await self.get_portfolio_tp_config()
+            if not cfg.get("enabled", False):
+                return 0
+
+            scoped_baskets, open_baskets, tracked_ids = await self._resolve_tracked_baskets(cfg)
+            if not open_baskets:
+                # If tracked baskets existed and all of them have now closed on their own,
+                # disarm cleanly so stale closed losses don't linger into a future session.
+                if tracked_ids and cfg.get("auto_disarm", True):
+                    cfg["enabled"] = False
+                    cfg["tracked_basket_ids"] = []
+                    await self.db.set_app_setting(PORTFOLIO_TP_SETTING_KEY, cfg)
+                    await self.db.log_audit(
+                        "PORTFOLIO_AUTO_TP_ALL_CLOSED",
+                        {"closed_tracked_ids": tracked_ids},
+                    )
+                return 0
+
+            # Safety: require live current_price on every active leg so a missing price
+            # on a losing leg can never falsely trigger a portfolio close.
+            for b in open_baskets:
+                for l in b.legs:
+                    if l.status in ("OPEN", "UNPROTECTED") and l.remaining_contracts > 0:
+                        if not l.current_price or l.current_price <= 0:
+                            logger.debug(
+                                "Portfolio TP skipped tick: missing live price on %s (leg #%d)",
+                                l.symbol,
+                                l.id,
+                            )
+                            return 0
+
+            status = await self.get_portfolio_tp_status(
+                scoped_baskets=scoped_baskets,
+                open_in_scope=open_baskets,
+                tracked_ids=tracked_ids,
+                fresh_equity=False,
+            )
+            if status.equity_usdt <= 0 or status.target_usd <= 0:
+                return 0
+            if status.combined_net_pnl_usd < status.target_usd:
+                return 0
+
+            # Triggered! Persist disarm state BEFORE closing so restarts can't re-fire.
+            self._portfolio_tp_in_progress = True
+            now = time.time()
+            close_ids = [b.id for b in open_baskets]
+            cfg["last_triggered_at"] = now
+            cfg["last_trigger_pnl_usd"] = status.combined_net_pnl_usd
+            cfg["tracked_basket_ids"] = []
+            if cfg.get("auto_disarm", True):
+                cfg["enabled"] = False
+            await self.db.set_app_setting(PORTFOLIO_TP_SETTING_KEY, cfg)
+
+            await self.db.log_audit(
+                "PORTFOLIO_AUTO_TP_TRIGGERED",
+                {
+                    "tracked_basket_ids": tracked_ids,
+                    "closed_basket_ids": close_ids,
+                    "equity_usdt": status.equity_usdt,
+                    "target_pct": status.target_pct,
+                    "target_usd": status.target_usd,
+                    "combined_gross_pnl_usd": status.combined_gross_pnl_usd,
+                    "est_exit_fee_usd": status.est_exit_fee_usd,
+                    "combined_net_pnl_usd": status.combined_net_pnl_usd,
+                    "auto_disarmed": bool(cfg.get("auto_disarm", True)),
+                },
+            )
+            await self.db.create_alert(
+                severity="INFO",
+                message=(
+                    f"Auto Limit-Close triggered on {len(close_ids)} open basket(s) "
+                    f"({', '.join('#' + str(i) for i in close_ids)}; tracked {', '.join('#' + str(i) for i in tracked_ids)}): "
+                    f"net PnL +${status.combined_net_pnl_usd:.2f} (+{status.combined_net_pnl_pct:.2f}% eq) "
+                    f">= target +${status.target_usd:.2f} (+{status.target_pct:.2f}%)."
+                    + (" Auto-disarmed." if cfg.get("auto_disarm", True) else "")
+                ),
+            )
+            logger.info(
+                "Portfolio Auto Limit-Close triggered on baskets %s (tracked=%s, net=$%.2f >= target=$%.2f)",
+                close_ids,
+                tracked_ids,
+                status.combined_net_pnl_usd,
+                status.target_usd,
+            )
+
+        # Execute limit_chase closes concurrently across all still-open tracked baskets
+        closed_count = 0
+        try:
+            results = await asyncio.gather(
+                *(self.close_basket(bid, close_mode="limit_chase") for bid in close_ids),
+                return_exceptions=True,
+            )
+            for bid, res in zip(close_ids, results):
+                if isinstance(res, Exception):
+                    logger.error("Portfolio Auto Limit-Close error on basket #%d: %s", bid, res)
+                    await self.db.create_alert(
+                        severity="CRITICAL",
+                        message=f"Portfolio Auto Limit-Close failed on Basket #{bid}: {res}",
+                        basket_id=bid,
+                    )
+                else:
+                    closed_count += 1
+        finally:
+            self._portfolio_tp_in_progress = False
+        return closed_count

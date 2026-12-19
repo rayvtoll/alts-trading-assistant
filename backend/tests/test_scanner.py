@@ -4,7 +4,12 @@ from __future__ import annotations
 
 import numpy as np
 
-from app.services.scanner import classify_ecosystem, compute_beta_r2, score_and_rank_tokens
+from app.services.scanner import (
+    classify_ecosystem,
+    compute_beta_r2,
+    score_and_rank_tokens,
+    select_auto_basket,
+)
 
 
 def test_compute_beta_and_r2_high_beta_tracker():
@@ -135,3 +140,70 @@ def test_decoupled_negative_beta_token_penalized_and_warned():
     assert sol.score_long > dec.score_long
     assert any("Low/neg BTC β" in w for w in dec.warnings)
     assert any("Low BTC R²" in w for w in dec.warnings)
+    assert dec.auto_excluded is True
+
+
+def test_parabolic_wide_spread_token_like_init_excluded_from_auto_best_5():
+    clean_names = ["PEPE", "HYPE", "ETH", "SOL", "DOGE", "LINK"]
+    raw = [
+        {
+            "symbol": f"{name}/USDT:USDT",
+            "base": name,
+            "ecosystem": "Alt",
+            "price": 10.0,
+            "median_7d_volume_usd": 10_000_000,
+            "volume_24h_usd": 12_000_000,
+            "ret_24h_pct": 3.0,
+            "ret_3d_pct": 6.0,
+            "ret_7d_pct": 12.0 - idx,
+            "rs_vs_btc_3d_pct": 4.0,
+            "rs_vs_btc_7d_pct": 10.0 - idx,
+            "vol_adj_momentum": 1.8 - idx * 0.1,
+            "beta_btc": 1.1,
+            "r2_btc": 0.65,
+            "funding_rate_pct": 0.01,
+            "funding_interval_hours": 8.0,
+            "spread_bps": 1.5,
+            "daily_vol_pct": 4.2,
+            "contract_size": 1.0,
+            "min_contracts": 1.0,
+        }
+        for idx, name in enumerate(clean_names)
+    ]
+    # Add an INIT-like parabolic blow-off / wide-spread / extreme-funding token
+    raw.append(
+        {
+            "symbol": "INIT/USDT:USDT",
+            "base": "INIT",
+            "ecosystem": "Alt",
+            "price": 0.85,
+            "median_7d_volume_usd": 1_800_000,
+            "volume_24h_usd": 2_100_000,
+            "ret_24h_pct": 10.7,
+            "ret_3d_pct": 45.0,
+            "ret_7d_pct": 98.4,
+            "rs_vs_btc_3d_pct": 44.0,
+            "rs_vs_btc_7d_pct": 99.5,
+            "vol_adj_momentum": 3.5,
+            "beta_btc": 1.0,
+            "r2_btc": 0.15,
+            "funding_rate_pct": -0.1101,
+            "funding_interval_hours": 4.0,
+            "spread_bps": 56.2,
+            "daily_vol_pct": 18.5,
+            "contract_size": 1.0,
+            "min_contracts": 1.0,
+        }
+    )
+
+    ranked = score_and_rank_tokens(raw)
+    init_tok = next(t for t in ranked if t.base == "INIT")
+    assert init_tok.auto_excluded is True
+    assert any("Wide spread" in r for r in init_tok.exclude_reasons)
+    assert any("Parabolic 7d" in r for r in init_tok.exclude_reasons)
+    assert any("Extreme funding" in r for r in init_tok.exclude_reasons)
+
+    best_5 = select_auto_basket(ranked, "long", count=5)
+    assert len(best_5) == 5
+    assert "INIT/USDT:USDT" not in best_5
+    assert best_5 == [f"{n}/USDT:USDT" for n in clean_names[:5]]

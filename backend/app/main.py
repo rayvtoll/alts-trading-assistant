@@ -61,6 +61,7 @@ async def lifespan(app: FastAPI):
             tick += 1
             try:
                 await basket_executor.check_auto_manage_tick()
+                await basket_executor.check_portfolio_tp_tick()
                 # Reconcile externally closed live legs (SL/TP hits on BloFin) every ~30s
                 # (starts at tick 3 = 30s after boot, never on tick 0 at startup!)
                 if tick % 3 == 0:

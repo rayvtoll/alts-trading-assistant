@@ -139,10 +139,13 @@ class TokenMetrics(BaseModel):
     funding_rate_pct: Optional[float] = None  # per interval, in %
     funding_interval_hours: Optional[float] = None
     spread_bps: Optional[float] = None
+    daily_vol_pct: Optional[float] = None
     score_long: float
     score_short: float
     why_summary: str
     warnings: list[str] = Field(default_factory=list)
+    auto_excluded: bool = False
+    exclude_reasons: list[str] = Field(default_factory=list)
     contract_size: float = 1.0
     min_contracts: float = 1.0
 
@@ -210,7 +213,7 @@ class SizingPreviewResponse(BaseModel):
 
 
 class ExecuteBasketRequest(SizingPreviewRequest):
-    chase_timeout_sec: Optional[float] = Field(default=None, ge=3.0, le=120.0)
+    chase_timeout_sec: Optional[float] = Field(default=None, ge=3.0, le=180.0)
     chase_max_drift_pct: Optional[float] = Field(default=None, ge=0.05, le=3.0)
     chase_fallback_market: Optional[bool] = None
     auto_manage_mode: AutoManageMode = "none"
@@ -219,6 +222,33 @@ class ExecuteBasketRequest(SizingPreviewRequest):
 
 class UpdateAutoManageRequest(BaseModel):
     auto_manage_mode: AutoManageMode
+
+
+class PortfolioTPConfig(BaseModel):
+    enabled: bool = False
+    target_pct: float = Field(default=0.2, gt=0.0, le=50.0)
+    auto_disarm: bool = True
+    tracked_basket_ids: list[int] = Field(default_factory=list)
+    last_triggered_at: Optional[float] = None
+    last_trigger_pnl_usd: Optional[float] = None
+
+
+class PortfolioTPStatus(PortfolioTPConfig):
+    equity_usdt: float = 0.0
+    equity_source: str = "dry_run_default"
+    target_usd: float = 0.0
+    open_baskets_count: int = 0
+    combined_gross_pnl_usd: float = 0.0
+    est_exit_fee_usd: float = 0.0
+    combined_net_pnl_usd: float = 0.0
+    combined_net_pnl_pct: float = 0.0
+    in_progress: bool = False
+
+
+class UpdatePortfolioTPRequest(BaseModel):
+    enabled: Optional[bool] = None
+    target_pct: Optional[float] = Field(default=None, gt=0.0, le=50.0)
+    auto_disarm: Optional[bool] = None
 
 
 class BasketLegRecord(BaseModel):

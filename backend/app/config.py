@@ -39,8 +39,10 @@ class Settings(BaseSettings):
 
     # Limit Chase Parameters
     chase_poll_sec: float = Field(default=1.5, ge=0.3, le=10.0)
-    chase_timeout_sec: float = Field(default=20.0, ge=3.0, le=120.0)
-    chase_max_drift_pct: float = Field(default=0.40, ge=0.05, le=3.0)
+    chase_timeout_sec: float = Field(default=40.0, ge=3.0, le=180.0)
+    chase_max_drift_pct: float = Field(default=0.60, ge=0.05, le=3.0)
+    chase_requote_threshold_pct: float = Field(default=0.03, ge=0.0, le=1.0)
+    chase_stale_requote_sec: float = Field(default=4.5, ge=0.5, le=30.0)
     chase_fallback_market: bool = True  # User preference: fallback to market
 
     # Hard Safety Guardrails (server-side)

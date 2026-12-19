@@ -69,7 +69,7 @@ class BloFinAdapter:
         retries: int = 4,
         **kwargs: Any,
     ) -> T:
-        """Serialize private BloFin requests with minimum spacing and automatic 429 backoff."""
+        """Pace private BloFin request starts with minimum spacing (without holding the lock across HTTP I/O) and automatic 429 backoff."""
         for attempt in range(retries):
             async with self._private_lock:
                 now = time.monotonic()
@@ -77,22 +77,25 @@ class BloFinAdapter:
                 if wait > 0:
                     await asyncio.sleep(wait)
                 self._last_private_call_ts = time.monotonic()
-                try:
-                    return await fn(*args, **kwargs)
-                except Exception as exc:
-                    if _is_rate_limit_error(exc) and attempt < retries - 1:
-                        backoff = 0.6 * (2 ** attempt)
-                        logger.warning(
-                            "BloFin 429 rate-limit on %s (attempt %d/%d) — retrying in %.1fs",
-                            getattr(fn, "__name__", str(fn)),
-                            attempt + 1,
-                            retries,
-                            backoff,
+            try:
+                return await fn(*args, **kwargs)
+            except Exception as exc:
+                if _is_rate_limit_error(exc) and attempt < retries - 1:
+                    backoff = 0.6 * (2 ** attempt)
+                    logger.warning(
+                        "BloFin 429 rate-limit on %s (attempt %d/%d) — retrying in %.1fs",
+                        getattr(fn, "__name__", str(fn)),
+                        attempt + 1,
+                        retries,
+                        backoff,
+                    )
+                    async with self._private_lock:
+                        self._last_private_call_ts = max(
+                            self._last_private_call_ts, time.monotonic() + backoff
                         )
-                        self._last_private_call_ts = time.monotonic() + backoff
-                    else:
-                        raise
-            await asyncio.sleep(0.6 * (2 ** attempt))
+                    await asyncio.sleep(backoff)
+                else:
+                    raise
         raise RuntimeError("Exhausted retries on BloFin private request")
 
     async def _paced_public(
@@ -276,8 +279,12 @@ class BloFinAdapter:
         since_ms: Optional[int] = None,
         limit: int = 200,
     ) -> list[list[float]]:
-        return await self.blofin.fetch_ohlcv(
-            symbol, timeframe=timeframe, since=since_ms, limit=limit
+        return await self._paced_public(
+            self.blofin.fetch_ohlcv,
+            symbol,
+            timeframe=timeframe,
+            since=since_ms,
+            limit=limit,
         )
 
     async def fetch_tickers(self) -> dict[str, dict[str, Any]]:
@@ -306,7 +313,7 @@ class BloFinAdapter:
     ) -> tuple[Optional[float], Optional[float]]:
         """Return (funding_rate_pct, funding_interval_hours) for a BloFin perp."""
         try:
-            fr = await self.blofin.fetch_funding_rate(symbol)
+            fr = await self._paced_public(self.blofin.fetch_funding_rate, symbol)
             rate_raw = fr.get("fundingRate")
             rate_pct = float(rate_raw) * 100.0 if rate_raw is not None else None
             interval_h: Optional[float] = None
@@ -438,10 +445,13 @@ class BloFinAdapter:
             side = "buy" if direction == "long" else "sell"
         amt = self.format_amount(symbol, contracts)
         px = self.format_price(symbol, price)
+        # Pass orderType='post_only' explicitly: CCXT's BloFin create_order_request has a bug
+        # where postOnly=True sets request['type']='post_only' while leaving orderType='limit',
+        # allowing orders to cross the book and incur 0.06% taker fees instead of 0.02% maker.
         params: dict[str, Any] = {
             "marginMode": "isolated",
             "positionSide": direction,
-            "postOnly": True,
+            "orderType": "post_only",
         }
         if reduce_only:
             params["reduceOnly"] = True
