@@ -27,6 +27,16 @@ logger = logging.getLogger(__name__)
 
 BE_FEE_BUFFER_PCT = 0.0010  # 0.10% buffer beyond entry so BE covers round-trip fees
 MAKER_EXIT_FEE_RATE = 0.0002  # 0.02% BloFin maker fee estimate for net portfolio TP check
+
+
+def _is_no_position_error(exc: Exception) -> bool:
+    """Return True if BloFin rejected a reduceOnly close because the position is already 0 (e.g. SL/TP just filled)."""
+    msg = str(exc).lower()
+    return (
+        "102022" in msg
+        or "no positions on this contract" in msg
+        or "position does not exist" in msg
+    )
 PORTFOLIO_TP_SETTING_KEY = "portfolio_tp"
 DEFAULT_PORTFOLIO_TP: dict[str, Any] = {
     "enabled": False,
@@ -938,6 +948,7 @@ class BasketExecutor:
         total_filled = 0.0
         weighted_px_sum = 0.0
         total_fee = 0.0
+        already_closed_on_exchange = False
         active_order_id: Optional[str] = None
         active_price: Optional[float] = None
         behind_since: Optional[float] = None
@@ -993,6 +1004,14 @@ class BasketExecutor:
                     active_price = desired_px
                     behind_since = None
                 except Exception as exc:
+                    if _is_no_position_error(exc):
+                        logger.info(
+                            "Limit-chase close on %s (%s): position already 0 on exchange (102022 — likely SL/TP just filled).",
+                            symbol,
+                            direction,
+                        )
+                        already_closed_on_exchange = True
+                        break
                     logger.debug("postOnly close limit rejected on %s (%s), retrying...", symbol, exc)
                     await asyncio.sleep(min(0.4, self.settings.chase_poll_sec))
                     continue
@@ -1075,24 +1094,40 @@ class BasketExecutor:
 
         rem_after = round_contracts_down(target_contracts - total_filled, step)
         used_fallback = False
-        if rem_after >= min_c and fallback_market:
-            mkt = await self.adapter.place_market_order(
-                symbol, direction, rem_after, reduce_only=True
-            )
-            mkt_oid = str(mkt.get("id") or "")
-            if mkt_oid and not mkt.get("average") and hasattr(self.adapter, "fetch_order_fill"):
-                fill_info = await self.adapter.fetch_order_fill(mkt_oid, symbol)
-                if fill_info:
-                    mkt = fill_info
-            m_qty = float(mkt.get("filled") or mkt.get("amount") or rem_after)
-            m_px = float(mkt.get("average") or mkt.get("price") or anchor_price)
-            total_filled += m_qty
-            weighted_px_sum += m_qty * m_px
-            total_fee += abs(float((mkt.get("fee") or {}).get("cost") or 0.0))
-            used_fallback = True
+        if rem_after >= min_c and fallback_market and not already_closed_on_exchange:
+            try:
+                mkt = await self.adapter.place_market_order(
+                    symbol, direction, rem_after, reduce_only=True
+                )
+            except Exception as exc:
+                if _is_no_position_error(exc):
+                    logger.info(
+                        "Market fallback close on %s (%s): position already 0 on exchange (102022).",
+                        symbol,
+                        direction,
+                    )
+                    already_closed_on_exchange = True
+                    mkt = None
+                else:
+                    raise
+            if mkt is not None:
+                mkt_oid = str(mkt.get("id") or "")
+                if mkt_oid and not mkt.get("average") and hasattr(self.adapter, "fetch_order_fill"):
+                    fill_info = await self.adapter.fetch_order_fill(mkt_oid, symbol)
+                    if fill_info:
+                        mkt = fill_info
+                m_qty = float(mkt.get("filled") or mkt.get("amount") or rem_after)
+                m_px = float(mkt.get("average") or mkt.get("price") or anchor_price)
+                total_filled += m_qty
+                weighted_px_sum += m_qty * m_px
+                total_fee += abs(float((mkt.get("fee") or {}).get("cost") or 0.0))
+                used_fallback = True
 
         avg_px = (weighted_px_sum / total_filled) if total_filled > 0 else anchor_price
-        mode = "limit_chase_close_market_fallback" if used_fallback else "limit_chase_close_maker"
+        if already_closed_on_exchange and total_filled <= 0:
+            mode = "already_closed_on_exchange"
+        else:
+            mode = "limit_chase_close_market_fallback" if used_fallback else "limit_chase_close_maker"
         return round(total_filled, 6), avg_px, total_fee, mode
 
     async def _close_leg_internal(
@@ -1136,18 +1171,30 @@ class BasketExecutor:
                 await self._cancel_leg_sl(leg)
             else:
                 await self._cancel_leg_sl(leg)
-                ord_res = await self.adapter.place_market_order(
-                    sym, leg["direction"], rem, reduce_only=True
-                )
-                ord_oid = str(ord_res.get("id") or "")
-                if ord_oid and not ord_res.get("average") and hasattr(self.adapter, "fetch_order_fill"):
-                    fill_info = await self.adapter.fetch_order_fill(ord_oid, sym)
-                    if fill_info:
-                        ord_res = fill_info
-                exit_px = float(ord_res.get("average") or ord_res.get("price") or exit_px)
-                fee_obj = ord_res.get("fee") or {}
-                if fee_obj.get("cost"):
-                    close_fee_usd = abs(float(fee_obj["cost"]))
+                try:
+                    ord_res = await self.adapter.place_market_order(
+                        sym, leg["direction"], rem, reduce_only=True
+                    )
+                except Exception as exc:
+                    if _is_no_position_error(exc):
+                        logger.info(
+                            "Market close on %s (%s): position already 0 on exchange (102022).",
+                            sym,
+                            leg["direction"],
+                        )
+                        ord_res = None
+                    else:
+                        raise
+                if ord_res is not None:
+                    ord_oid = str(ord_res.get("id") or "")
+                    if ord_oid and not ord_res.get("average") and hasattr(self.adapter, "fetch_order_fill"):
+                        fill_info = await self.adapter.fetch_order_fill(ord_oid, sym)
+                        if fill_info:
+                            ord_res = fill_info
+                    exit_px = float(ord_res.get("average") or ord_res.get("price") or exit_px)
+                    fee_obj = ord_res.get("fee") or {}
+                    if fee_obj.get("cost"):
+                        close_fee_usd = abs(float(fee_obj["cost"]))
 
             # Fetch BloFin's exact settled net realizedPnl (includes entry+exit fees & funding)
             if hasattr(self.adapter, "fetch_closed_position_pnl"):

@@ -712,6 +712,10 @@
     stack.innerHTML = state.alerts
       .map((a) => {
         const isCrit = a.severity === "CRITICAL";
+        const isInfo = a.severity === "INFO";
+        const alertTitle = isCrit
+          ? (a.leg_id ? "UNPROTECTED POSITION ALERT" : "CRITICAL ALERT")
+          : (isInfo ? "INFO" : "WARNING");
         const legBtns = a.leg_id
           ? `<button class="btn btn-xs btn-amber" data-retry-sl="${a.leg_id}">Retry SL Now</button>
              <button class="btn btn-xs btn-short" data-emergency-close-leg="${a.leg_id}">Emergency Close Leg</button>`
@@ -719,7 +723,7 @@
         return `
           <div class="${isCrit ? "critical-banner" : "warning-banner"}">
             <div style="font-size:12px;">
-              <strong>${isCrit ? "UNPROTECTED POSITION ALERT" : "WARNING"}:</strong>
+              <strong>${alertTitle}:</strong>
               <span>${escapeHtml(a.message)}</span>
             </div>
             <div class="banner-actions">

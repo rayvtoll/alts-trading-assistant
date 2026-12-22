@@ -748,3 +748,58 @@ async def test_portfolio_auto_tp_keeps_sl_closed_basket_in_sum_and_includes_newl
     assert after.enabled is False
     assert after.tracked_basket_ids == []
     await db.close()
+
+
+@pytest.mark.asyncio
+async def test_close_basket_handles_blofin_102022_already_closed_cleanly(tmp_path):
+    db = Database(tmp_path / "test_102022.db")
+    await db.connect()
+    settings = Settings(
+        dry_run=False,
+        blofin_api_key="k",
+        blofin_secret="s",
+        blofin_password="p",
+        chase_poll_sec=0.3,
+        chase_timeout_sec=3.0,
+    )
+    adapter = MockAdapter(fill_limit_immediately=False)
+    scanner = MarketScanner(adapter=adapter, settings=settings)  # type: ignore[arg-type]
+    executor = BasketExecutor(adapter=adapter, db=db, scanner=scanner, settings=settings)  # type: ignore[arg-type]
+
+    b = await executor.execute_basket(
+        ExecuteBasketRequest(
+            symbols=["SOL/USDT:USDT"],
+            direction="short",
+            sl_pct=7.0,
+            leverage=7,
+            auto_tp_enabled=False,
+            entry_mode="market",
+        )
+    )
+
+    # Simulate BloFin returning 102022 (SL already closed position right before limit_chase close)
+    async def no_pos_limit(*args, **kwargs):
+        raise RuntimeError(
+            'blofin {"code":"1","msg":"All operations failed","data":[{"code":"102022","msg":"No positions on this contract. Turn off Reduce-only to continue."}]}'
+        )
+
+    async def settled_hist(**kwargs):
+        return {
+            "realized_pnl_usd": -11.74,
+            "open_avg_price": 150.0,
+            "close_avg_price": 160.5,
+            "fee_usd": -0.20,
+            "closed_at_ts": 1_700_000_050.0,
+        }
+
+    adapter.place_post_only_limit = no_pos_limit  # type: ignore[method-assign]
+    adapter.fetch_closed_position_pnl = settled_hist  # type: ignore[attr-defined]
+
+    closed = await executor.close_basket(b.id, close_mode="limit_chase")
+    assert closed.status == "CLOSED"
+    assert closed.legs[0].status == "CLOSED"
+    assert closed.legs[0].realized_pnl_usd == pytest.approx(-11.74)
+    # Must NOT have raised any CRITICAL alert!
+    alerts = await db.list_alerts(only_unacknowledged=True)
+    assert not any(a["severity"] == "CRITICAL" for a in alerts)
+    await db.close()
