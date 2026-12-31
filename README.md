@@ -21,9 +21,12 @@ Local semi-automated trading cockpit for **watching BTC on a 90% Fixed Range Vol
   - **Active Basket Controls:** 1-click **Move All SLs → Breakeven**, **Scale Out 50%**, and **Close Entire Basket** (strictly scoped to app-tracked alt legs).
 
 ## Quick Start
+Requires [uv](https://docs.astral.sh/uv/) (`brew install uv` on macOS).
+
 ```bash
 cd alts-trading-assistant
 cp .env.example .env
+uv sync
 ./run.sh
 ```
 Open **http://127.0.0.1:8088** in your browser.
@@ -33,7 +36,8 @@ Open **http://127.0.0.1:8088** in your browser.
 > 2. Add `BLOFIN_API_KEY`, `BLOFIN_SECRET`, and `BLOFIN_PASSWORD` to `.env`.
 > 3. Test in `DRY_RUN=true` first, verify the header shows `Hedge Mode ✓`, then set `DRY_RUN=false` and restart `./run.sh`.
 
-## Running Tests
+## Running Tests & Scripts
 ```bash
-.venv/bin/pytest -v
+uv run pytest -v
+uv run python scripts/research_universe_and_basket_size.py
 ```
