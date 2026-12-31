@@ -652,6 +652,7 @@
         manual_override: "Manual Equity",
       };
       $("equity-source-label").textContent = srcLabel[st.equity_source] || "Equity";
+      renderTopbarOpenPnl();
 
       // Apply backend defaults on first boot
       if (!window.__defaultsApplied && st.defaults) {
@@ -1187,6 +1188,42 @@
       pill.className = "pill";
       pill.textContent = "OFF";
     }
+    renderTopbarOpenPnl();
+  }
+
+  function renderTopbarOpenPnl() {
+    const valEl = $("topbar-open-pnl-val");
+    const lblEl = $("topbar-open-pnl-label");
+    const boxEl = $("topbar-open-pnl-box");
+    if (!valEl || !lblEl) return;
+
+    const s = state.portfolioTp;
+    if (!s) return;
+
+    const tracked = Array.isArray(s.tracked_basket_ids) ? s.tracked_basket_ids : [];
+    const hasScope = s.open_baskets_count > 0 || (s.enabled && tracked.length > 0);
+    if (!hasScope) {
+      lblEl.textContent = "Open Net PnL";
+      valEl.textContent = "$0.00";
+      valEl.className = "equity-val mono";
+      valEl.style.color = "var(--text-muted)";
+      if (boxEl) boxEl.title = "No open alt baskets";
+      return;
+    }
+
+    const netPnl = Number(s.combined_net_pnl_usd || 0);
+    const netPct = Number(s.combined_net_pnl_pct || 0);
+    const pctSign = netPct >= 0 ? "+" : "";
+    lblEl.textContent =
+      s.enabled && tracked.length > 0
+        ? `Tracked Net (${tracked.map((id) => `#${id}`).join(", ")})`
+        : `Open Net (${s.open_baskets_count})`;
+    valEl.textContent = `${fmtUsd(netPnl, true)} (${pctSign}${netPct.toFixed(2)}%)`;
+    valEl.style.color = "";
+    valEl.className = `equity-val mono ${netPnl >= 0 ? "pos" : "neg"}`;
+    if (boxEl) {
+      boxEl.title = `Net PnL: ${fmtUsd(netPnl, true)} (Gross ${fmtUsd(s.combined_gross_pnl_usd, true)} − est. 0.02% maker exit fee ${fmtUsd(s.est_exit_fee_usd)})`;
+    }
   }
 
   async function loadBaskets() {
@@ -1195,6 +1232,7 @@
       if (state.bottomTab === "audit") {
         state.auditLogs = await api("/api/trading/audit?limit=50");
       }
+      renderTopbarOpenPnl();
       renderBottomPanel();
       await loadPortfolioTp();
     } catch (err) {

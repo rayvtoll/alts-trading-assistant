@@ -187,6 +187,12 @@ html, body {
   gap: 10px;
 }
 
+.topbar-sep {
+  width: 1px;
+  height: 24px;
+  background: var(--border);
+}
+
 .equity-box {
   display: flex;
   flex-direction: column;
