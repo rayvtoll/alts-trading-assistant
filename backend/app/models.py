@@ -213,8 +213,42 @@ class SizingPreviewResponse(BaseModel):
 
 
 class ExecuteBasketRequest(SizingPreviewRequest):
-    chase_timeout_sec: Optional[float] = Field(default=None, ge=3.0, le=180.0)
-    chase_max_drift_pct: Optional[float] = Field(default=None, ge=0.05, le=3.0)
+    chase_timeout_sec: Optional[float] = Field(default=None, ge=3.0, le=300.0)
+    chase_max_drift_pct: Optional[float] = Field(default=None, ge=0.05, le=5.0)
+    chase_fallback_market: Optional[bool] = None
+    auto_manage_mode: AutoManageMode = "none"
+    note: str = ""
+
+
+class DualPreviewRequest(BaseModel):
+    long_symbols: list[str] = Field(..., min_length=1, max_length=10)
+    short_symbols: list[str] = Field(..., min_length=1, max_length=10)
+    total_risk_pct: float = Field(default=1.0, gt=0.05, le=10.0)
+    sl_pct: float = Field(default=7.0, gt=0.5, le=25.0)
+    leverage: int = Field(default=7, ge=1, le=20)
+    auto_tp_enabled: bool = False
+    tp_sl_multiplier: float = Field(default=2.0, gt=0.2, le=10.0)
+    entry_mode: EntryMode = "limit_chase"
+    equity_override_usdt: Optional[float] = Field(default=None, gt=0.0)
+
+
+class DualPreviewResponse(BaseModel):
+    long_preview: SizingPreviewResponse
+    short_preview: SizingPreviewResponse
+    equity_usdt: float
+    equity_source: Literal["live_blofin", "dry_run_default", "manual_override"]
+    per_basket_risk_pct: float
+    combined_risk_usd: float
+    combined_notional_usd: float
+    combined_margin_usd: float
+    combined_margin_pct_of_equity: float
+    dry_run: bool
+    blocking_errors: list[str] = Field(default_factory=list)
+
+
+class ExecuteDualBasketRequest(DualPreviewRequest):
+    chase_timeout_sec: Optional[float] = Field(default=None, ge=3.0, le=300.0)
+    chase_max_drift_pct: Optional[float] = Field(default=None, ge=0.05, le=5.0)
     chase_fallback_market: Optional[bool] = None
     auto_manage_mode: AutoManageMode = "none"
     note: str = ""

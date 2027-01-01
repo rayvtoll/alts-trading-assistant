@@ -43,6 +43,7 @@ async def lifespan(app: FastAPI):
     basket_executor = BasketExecutor(
         adapter=adapter, db=db, scanner=market_scanner, settings=settings
     )
+    await basket_executor.recover_interrupted_transitions()
 
     app.state.settings = settings
     app.state.db = db
@@ -86,6 +87,7 @@ async def lifespan(app: FastAPI):
         await watcher_task
     except asyncio.CancelledError:
         pass
+    await basket_executor.shutdown_background_tasks()
     await market_scanner.stop_background_loop()
     await adapter.close()
     await db.close()

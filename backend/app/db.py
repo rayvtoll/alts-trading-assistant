@@ -209,6 +209,7 @@ class Database:
         tp_sl_multiplier: Optional[float],
         auto_manage_mode: str = "none",
         note: str = "",
+        status: str = "OPEN",
     ) -> int:
         now = time.time()
         cur = await self.conn.execute(
@@ -216,9 +217,9 @@ class Database:
             INSERT INTO baskets (
                 direction, status, dry_run, leverage, sl_pct, tp_sl_multiplier,
                 auto_manage_mode, note, created_at
-            ) VALUES (?, 'OPEN', ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (direction, 1 if dry_run else 0, leverage, sl_pct, tp_sl_multiplier, auto_manage_mode, note, now),
+            (direction, status, 1 if dry_run else 0, leverage, sl_pct, tp_sl_multiplier, auto_manage_mode, note, now),
         )
         await self.conn.commit()
         return int(cur.lastrowid)
@@ -333,6 +334,10 @@ class Database:
         statuses = [r["status"] for r in await cur.fetchall()]
         if not statuses:
             new_status = "CLOSED"
+        elif any(s == "OPENING" for s in statuses):
+            new_status = "OPENING"
+        elif any(s == "CLOSING" for s in statuses):
+            new_status = "CLOSING"
         elif all(s in ("CLOSED", "FAILED") for s in statuses):
             new_status = "CLOSED"
         elif any(s == "CLOSED" for s in statuses):

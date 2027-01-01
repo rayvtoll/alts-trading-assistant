@@ -12,7 +12,10 @@ from app.models import (
     AuditLogRecord,
     BasketLegRecord,
     BasketRecord,
+    DualPreviewRequest,
+    DualPreviewResponse,
     ExecuteBasketRequest,
+    ExecuteDualBasketRequest,
     PortfolioTPStatus,
     SizingPreviewRequest,
     SizingPreviewResponse,
@@ -38,11 +41,13 @@ async def preview_basket(
 
 @router.post("/execute", response_model=BasketRecord)
 async def execute_basket(
-    request: Request, body: ExecuteBasketRequest
+    request: Request,
+    body: ExecuteBasketRequest,
+    background: bool = Query(default=False),
 ) -> BasketRecord:
     executor = request.app.state.executor
     try:
-        return await executor.execute_basket(body)
+        return await executor.execute_basket(body, background=background)
     except ForbiddenSymbolError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     except ValueError as exc:
@@ -51,6 +56,38 @@ async def execute_basket(
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Basket execution error: {exc}") from exc
+
+
+@router.post("/preview-dual", response_model=DualPreviewResponse)
+async def preview_dual_baskets(
+    request: Request, body: DualPreviewRequest
+) -> DualPreviewResponse:
+    executor = request.app.state.executor
+    try:
+        return await executor.preview_dual_baskets(body)
+    except ForbiddenSymbolError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/execute-dual", response_model=list[BasketRecord])
+async def execute_dual_baskets(
+    request: Request,
+    body: ExecuteDualBasketRequest,
+    background: bool = Query(default=True),
+) -> list[BasketRecord]:
+    executor = request.app.state.executor
+    try:
+        return await executor.execute_dual_baskets(body, background=background)
+    except ForbiddenSymbolError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Dual basket execution error: {exc}") from exc
 
 
 @router.get("/baskets", response_model=list[BasketRecord])
@@ -123,14 +160,17 @@ async def close_basket(
     request: Request,
     basket_id: int,
     mode: Literal["market", "limit_chase"] = Query(default="market"),
+    background: bool = Query(default=False),
 ) -> BasketRecord:
     executor = request.app.state.executor
     try:
-        return await executor.close_basket(basket_id, close_mode=mode)
+        return await executor.close_basket(basket_id, close_mode=mode, background=background)
     except ForbiddenSymbolError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 @router.post("/legs/{leg_id}/retry-sl", response_model=BasketLegRecord)
@@ -151,14 +191,17 @@ async def close_single_leg(
     request: Request,
     leg_id: int,
     mode: Literal["market", "limit_chase"] = Query(default="market"),
+    background: bool = Query(default=False),
 ) -> BasketRecord:
     executor = request.app.state.executor
     try:
-        return await executor.close_single_leg(leg_id, close_mode=mode)
+        return await executor.close_single_leg(leg_id, close_mode=mode, background=background)
     except ForbiddenSymbolError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 @router.get("/alerts", response_model=list[AlertRecord])

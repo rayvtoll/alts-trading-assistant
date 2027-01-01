@@ -988,6 +988,16 @@
     cta.className = `btn cta-btn ${state.direction === "long" ? "btn-long" : "btn-short"}`;
     cta.disabled = n === 0;
     $("selected-count-pill").textContent = `${n} selected`;
+
+    const dualBtn = $("btn-preview-dual");
+    if (dualBtn) {
+      const hasBest = state.scanner && Array.isArray(state.scanner.best_5) && state.scanner.best_5.length > 0;
+      const hasWorst = state.scanner && Array.isArray(state.scanner.worst_5) && state.scanner.worst_5.length > 0;
+      const lCount = state.userCustomizedSelection && state.direction === "long" ? n : (hasBest ? state.scanner.best_5.length : 0);
+      const sCount = state.userCustomizedSelection && state.direction === "short" ? n : (hasWorst ? state.scanner.worst_5.length : 0);
+      dualBtn.textContent = `Preview & Execute BOTH (${lCount} LONG + ${sCount} SHORT)`;
+      dualBtn.disabled = !(lCount > 0 && sCount > 0);
+    }
   }
 
   async function openPreviewModal() {
@@ -1016,7 +1026,7 @@
         method: "POST",
         body: JSON.stringify(payload),
       });
-      state.lastPreview = { payload, preview: prev };
+      state.lastPreview = { isDual: false, payload, preview: prev };
       renderPreviewModal(prev, autoManageMode);
       $("preview-modal").classList.add("open");
     } catch (err) {
@@ -1024,6 +1034,115 @@
     } finally {
       updateLiveSizingSummary();
     }
+  }
+
+  async function openDualPreviewModal() {
+    if (!state.scanner) return;
+    const best5 = state.scanner.best_5 || [];
+    const worst5 = state.scanner.worst_5 || [];
+    const longSymbols =
+      state.userCustomizedSelection && state.direction === "long" && state.selectedSymbols.size > 0
+        ? Array.from(state.selectedSymbols)
+        : best5;
+    const shortSymbols =
+      state.userCustomizedSelection && state.direction === "short" && state.selectedSymbols.size > 0
+        ? Array.from(state.selectedSymbols)
+        : worst5;
+    if (!longSymbols.length || !shortSymbols.length) {
+      toast("Wait for scanner Top-20 Best 5 & Worst 5 to finish loading.", "err");
+      return;
+    }
+
+    const { riskPct, slPct, leverage, autoTp, tpMult, equityOverride, autoManageMode } = getExecInputs();
+    const btn = $("btn-preview-dual");
+    btn.disabled = true;
+    btn.textContent = "Computing dual preview…";
+
+    try {
+      const payload = {
+        long_symbols: longSymbols,
+        short_symbols: shortSymbols,
+        total_risk_pct: riskPct,
+        sl_pct: slPct,
+        leverage,
+        auto_tp_enabled: autoTp,
+        tp_sl_multiplier: tpMult,
+        entry_mode: state.entryMode,
+        equity_override_usdt: equityOverride,
+        auto_manage_mode: autoManageMode,
+      };
+      const dual = await api("/api/trading/preview-dual", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      state.lastPreview = { isDual: true, payload, preview: dual };
+      renderDualPreviewModal(dual, autoManageMode);
+      $("preview-modal").classList.add("open");
+    } catch (err) {
+      toast(`Dual preview failed: ${err.message}`, "err");
+    } finally {
+      updateLiveSizingSummary();
+    }
+  }
+
+  function renderDualPreviewModal(dual, autoManageMode = "none") {
+    const lp = dual.long_preview;
+    const sp = dual.short_preview;
+    const totalLegs = lp.legs.length + sp.legs.length;
+    const autoLabel = AUTO_MANAGE_LABELS[autoManageMode] || "Manual";
+    $("modal-title").textContent = `Confirm DUAL Baskets (${lp.legs.length} LONG + ${sp.legs.length} SHORT) — ${
+      dual.dry_run ? "DRY RUN" : "LIVE BLOFIN"
+    }`;
+    $("modal-subtitle").textContent =
+      `${lp.leverage}x Isolated · Hedge Mode · ${
+        lp.entry_mode === "limit_chase"
+          ? "Background Limit Chase (up to 120s maker → Market fallback)"
+          : "Instant Market"
+      } · Auto-SL ${lp.sl_pct}%${lp.auto_tp_enabled ? ` · Auto-TP ${(lp.sl_pct * lp.tp_sl_multiplier).toFixed(1)}%` : " · Auto-TP OFF"} · Watcher: ${autoLabel}`;
+
+    if (dual.blocking_errors.length) {
+      $("modal-errors").innerHTML = `
+        <div class="critical-banner" style="animation:none;">
+          <div><strong>BLOCKED:</strong> ${dual.blocking_errors.map(escapeHtml).join(" | ")}</div>
+        </div>`;
+    } else {
+      $("modal-errors").innerHTML = "";
+    }
+
+    $("modal-summary").innerHTML = `
+      <div class="sum-cell"><span class="sum-label">Equity Used</span><span class="sum-val">${fmtUsd(dual.equity_usdt)}</span></div>
+      <div class="sum-cell"><span class="sum-label">2-Basket Risk</span><span class="sum-val">${fmtUsd(dual.combined_risk_usd)} (${dual.per_basket_risk_pct}%/ea)</span></div>
+      <div class="sum-cell"><span class="sum-label">Combined Notional</span><span class="sum-val">${fmtUsd(dual.combined_notional_usd)}</span></div>
+      <div class="sum-cell"><span class="sum-label">Combined Margin</span><span class="sum-val">${fmtUsd(dual.combined_margin_usd)} (${dual.combined_margin_pct_of_equity}%)</span></div>
+    `;
+
+    const allLegs = [...lp.legs, ...sp.legs];
+    $("modal-legs-tbody").innerHTML = allLegs
+      .map(
+        (l) => `
+      <tr class="${l.valid ? "" : "unprotected-row"}">
+        <td>
+          <strong>${escapeHtml(l.base)}</strong>
+          <span class="pill ${l.direction === "long" ? "pill-green" : "pill-red"}" style="margin-left:4px;font-size:9px;padding:1px 5px;">${l.direction.toUpperCase()}</span>
+        </td>
+        <td class="mono">${fmtPx(l.price)}</td>
+        <td class="mono">${l.contracts}</td>
+        <td class="mono">${fmtUsd(l.notional_usd)}</td>
+        <td class="mono">${fmtUsd(l.isolated_margin_usd)}</td>
+        <td class="mono">${fmtUsd(l.risk_usd)}</td>
+        <td class="mono neg">${fmtPx(l.sl_price)}</td>
+        <td class="mono pos">${l.tp_price ? fmtPx(l.tp_price) : "OFF"}</td>
+        <td class="mono" style="color:var(--text-dim);">$${l.est_maker_fee_usd.toFixed(2)} / $${l.est_taker_fee_usd.toFixed(2)}</td>
+      </tr>`
+      )
+      .join("");
+
+    const confirmBtn = $("btn-modal-confirm");
+    confirmBtn.disabled = dual.blocking_errors.length > 0;
+    confirmBtn.className = "btn btn-dual";
+    confirmBtn.textContent = dual.dry_run
+      ? `Execute Paper BOTH (${totalLegs} legs)`
+      : `FIRE LIVE BOTH (${lp.legs.length} LONG + ${sp.legs.length} SHORT)`;
   }
 
   function renderPreviewModal(prev, autoManageMode = "none") {
@@ -1034,7 +1153,9 @@
     }`;
     $("modal-subtitle").textContent =
       `${prev.leverage}x Isolated · Hedge Mode (${prev.direction}) · ${
-        prev.entry_mode === "limit_chase" ? "Limit Chase (0.02% Maker → Market fallback)" : "Instant Market"
+        prev.entry_mode === "limit_chase"
+          ? "Background Limit Chase (up to 120s maker → Market fallback)"
+          : "Instant Market"
       } · Auto-SL ${prev.sl_pct}%${prev.auto_tp_enabled ? ` · Auto-TP ${(prev.sl_pct * prev.tp_sl_multiplier).toFixed(1)}%` : " · Auto-TP OFF"} · Watcher: ${autoLabel}`;
 
     if (prev.blocking_errors.length) {
@@ -1082,23 +1203,43 @@
     if (!state.lastPreview) return;
     const btn = $("btn-modal-confirm");
     btn.disabled = true;
-    btn.textContent = "Executing orders…";
+    btn.textContent = "Starting execution…";
 
     try {
       const body = {
         ...state.lastPreview.payload,
         note: $("inp-basket-note").value.trim(),
       };
-      const basket = await api("/api/trading/execute", {
-        method: "POST",
-        body: JSON.stringify(body),
-      });
-      $("preview-modal").classList.remove("open");
-      $("inp-basket-note").value = "";
-      toast(
-        `Basket #${basket.id} (${basket.direction.toUpperCase()}) opened with ${basket.legs.length} legs!`,
-        basket.unprotected_count > 0 ? "err" : "ok"
-      );
+      const useBg = body.entry_mode === "limit_chase";
+
+      if (state.lastPreview.isDual) {
+        const baskets = await api(`/api/trading/execute-dual?background=${useBg ? "true" : "false"}`, {
+          method: "POST",
+          body: JSON.stringify(body),
+        });
+        $("preview-modal").classList.remove("open");
+        $("inp-basket-note").value = "";
+        const idsStr = baskets.map((b) => `#${b.id} (${b.direction.toUpperCase()})`).join(" + ");
+        toast(
+          useBg
+            ? `Chasing ${idsStr} in background (up to 120s maker limit)…`
+            : `Opened ${idsStr}!`,
+          baskets.some((b) => b.unprotected_count > 0) ? "err" : "ok"
+        );
+      } else {
+        const basket = await api(`/api/trading/execute?background=${useBg ? "true" : "false"}`, {
+          method: "POST",
+          body: JSON.stringify(body),
+        });
+        $("preview-modal").classList.remove("open");
+        $("inp-basket-note").value = "";
+        toast(
+          useBg
+            ? `Basket #${basket.id} (${basket.direction.toUpperCase()}) chasing in background (up to 120s maker limit)…`
+            : `Basket #${basket.id} (${basket.direction.toUpperCase()}) opened with ${basket.legs.length} legs!`,
+          basket.unprotected_count > 0 ? "err" : "ok"
+        );
+      }
       await Promise.all([loadBaskets(), loadAlerts(), loadStatus()]);
     } catch (err) {
       toast(`Execution failed: ${err.message}`, "err");
@@ -1285,6 +1426,7 @@
     container.innerHTML = filtered
       .map((b) => {
         const isOpen = b.status !== "CLOSED";
+        const isBusy = b.status === "OPENING" || b.status === "CLOSING";
         const upnlCls = b.total_unrealized_pnl_usd >= 0 ? "pos" : "neg";
         const rpnlCls = b.total_realized_pnl_usd >= 0 ? "pos" : "neg";
         const dirPill =
@@ -1294,10 +1436,13 @@
         const modePill = b.dry_run
           ? `<span class="pill pill-dry">DRY RUN</span>`
           : `<span class="pill pill-live">LIVE</span>`;
+        const busyPill = isBusy
+          ? `<span class="pill pill-chasing">${b.status === "OPENING" ? "OPENING (Limit Chase)…" : "CLOSING (Limit Chase)…"}</span>`
+          : "";
 
         const curAuto = b.auto_manage_mode || "none";
         const autoSelectHtml = isOpen
-          ? `<select class="auto-manage-select" data-basket-auto="${b.id}" title="Change live background auto-exit watcher for this basket">
+          ? `<select class="auto-manage-select" data-basket-auto="${b.id}" ${isBusy ? "disabled" : ""} title="Change live background auto-exit watcher for this basket">
                <option value="none" ${curAuto === "none" ? "selected" : ""}>Watcher: Manual</option>
                <option value="trail_7" ${curAuto === "trail_7" ? "selected" : ""}>Watcher: Trail 7% @ +1R</option>
                <option value="trail_5" ${curAuto === "trail_5" ? "selected" : ""}>Watcher: Trail 5% @ +1R</option>
@@ -1309,33 +1454,38 @@
         const actionBtns = isOpen
           ? `<div class="toolbar-group">
                ${autoSelectHtml}
-               <button class="btn btn-xs btn-amber" data-basket-be="${b.id}">Move All SLs → BE</button>
-               <button class="btn btn-xs" data-basket-scale="${b.id}">Scale Out 50%</button>
-               <button class="btn btn-xs btn-active" data-basket-close-limit="${b.id}" title="Close all legs via postOnly maker Limit Chase (0.02% fee -> Market fallback on timeout/drift)">Close Limit</button>
-               <button class="btn btn-xs btn-danger" data-basket-close="${b.id}" title="Close all legs immediately at Market (0.06% taker fee)">Close Market</button>
+               <button class="btn btn-xs btn-amber" data-basket-be="${b.id}" ${isBusy ? "disabled" : ""}>Move All SLs → BE</button>
+               <button class="btn btn-xs" data-basket-scale="${b.id}" ${isBusy ? "disabled" : ""}>Scale Out 50%</button>
+               <button class="btn btn-xs btn-active" data-basket-close-limit="${b.id}" ${isBusy ? "disabled" : ""} title="Close all legs in background via postOnly maker Limit Chase (up to 120s -> Market fallback)">${b.status === "CLOSING" ? "Chasing…" : "Close Limit"}</button>
+               <button class="btn btn-xs btn-danger" data-basket-close="${b.id}" ${isBusy ? "disabled" : ""} title="Close all legs immediately at Market (0.06% taker fee)">Close Market</button>
              </div>`
           : `<span class="pill">CLOSED · ${fmtTime(b.closed_at)}</span>`;
 
         const rowsHtml = b.legs
           .map((l) => {
             const unprot = l.status === "UNPROTECTED";
+            const legBusy = l.status === "OPENING" || l.status === "CLOSING";
             const stCls =
               l.status === "OPEN"
                 ? "pill pill-green"
+                : legBusy
+                ? "pill pill-chasing"
                 : unprot
                 ? "pill pill-red"
                 : "pill";
             const pnlStr =
-              l.status === "CLOSED"
+              l.status === "OPENING"
+                ? `<span class="mono" style="color:var(--text-muted);">Chasing…</span>`
+                : l.status === "CLOSED"
                 ? `<span class="mono ${l.realized_pnl_usd >= 0 ? "pos" : "neg"}">${fmtUsd(l.realized_pnl_usd, true)} (real)</span>`
                 : `<span class="mono ${(l.unrealized_pnl_usd || 0) >= 0 ? "pos" : "neg"}">${fmtUsd(l.unrealized_pnl_usd, true)} (${fmtPct(l.unrealized_pnl_pct)})</span>`;
 
             const legActions =
               l.status === "OPEN" || unprot
                 ? `${unprot ? `<button class="btn btn-xs btn-amber" data-retry-sl="${l.id}">Retry SL</button> ` : ""}
-                   <button class="btn btn-xs btn-active" data-close-leg-limit="${l.id}" title="Close leg via maker Limit Chase">Limit</button>
+                   <button class="btn btn-xs btn-active" data-close-leg-limit="${l.id}" title="Close leg in background via maker Limit Chase">Limit</button>
                    <button class="btn btn-xs btn-danger" data-emergency-close-leg="${l.id}" title="Close leg immediately at Market">Mkt</button>`
-                : "--";
+                : (legBusy ? `<span style="font-size:10px;color:var(--cyan);">Chasing…</span>` : "--");
 
             return `
               <tr class="${unprot ? "unprotected-row" : ""}">
@@ -1372,6 +1522,7 @@
                 <strong class="mono">Basket #${b.id}</strong>
                 ${dirPill}
                 ${modePill}
+                ${busyPill}
                 <span class="pill">${b.leverage}x Iso · SL ${b.sl_pct}%${b.tp_sl_multiplier ? ` · TP ${b.tp_sl_multiplier}x` : ""}</span>
                 <span class="mono" style="color:var(--text-dim);font-size:11px;">
                   Margin ${fmtUsd(b.total_margin_usd)} · Notional ${fmtUsd(b.total_notional_usd)}
@@ -1697,6 +1848,9 @@
 
     $("btn-refresh-scan").addEventListener("click", () => loadScanner(true));
     $("btn-preview-execute").addEventListener("click", openPreviewModal);
+    if ($("btn-preview-dual")) {
+      $("btn-preview-dual").addEventListener("click", openDualPreviewModal);
+    }
     $("btn-modal-close").addEventListener("click", () => $("preview-modal").classList.remove("open"));
     $("btn-modal-cancel").addEventListener("click", () => $("preview-modal").classList.remove("open"));
     $("btn-modal-confirm").addEventListener("click", confirmExecuteBasket);
@@ -1763,12 +1917,12 @@
       const closeLimitBtn = e.target.closest("[data-basket-close-limit]");
       if (closeLimitBtn) {
         const id = Number(closeLimitBtn.getAttribute("data-basket-close-limit"));
-        if (!window.confirm(`Close ALL open alt legs in Basket #${id} via Limit Chase (0.02% maker → Market fallback)? (Never touches BTC)`)) return;
+        if (!window.confirm(`Close ALL open alt legs in Basket #${id} in background via Limit Chase (up to 120s maker → Market fallback)? (Never touches BTC)`)) return;
         closeLimitBtn.disabled = true;
         closeLimitBtn.textContent = "Chasing…";
         try {
-          await api(`/api/trading/baskets/${id}/close?mode=limit_chase`, { method: "POST" });
-          toast(`Basket #${id} closed via Limit Chase.`);
+          await api(`/api/trading/baskets/${id}/close?mode=limit_chase&background=true`, { method: "POST" });
+          toast(`Basket #${id} closing in background (up to 120s maker limit chase)…`);
           await Promise.all([loadBaskets(), loadAlerts(), loadStatus()]);
         } catch (err) {
           toast(`Limit close failed: ${err.message}`, "err");
@@ -1796,11 +1950,11 @@
       const closeLegLimitBtn = e.target.closest("[data-close-leg-limit]");
       if (closeLegLimitBtn) {
         const legId = Number(closeLegLimitBtn.getAttribute("data-close-leg-limit"));
-        if (!window.confirm(`Close leg #${legId} via Limit Chase (maker → Market fallback)?`)) return;
+        if (!window.confirm(`Close leg #${legId} in background via Limit Chase (up to 120s maker → Market fallback)?`)) return;
         closeLegLimitBtn.disabled = true;
         try {
-          await api(`/api/trading/legs/${legId}/close?mode=limit_chase`, { method: "POST" });
-          toast(`Leg #${legId} closed via Limit Chase.`);
+          await api(`/api/trading/legs/${legId}/close?mode=limit_chase&background=true`, { method: "POST" });
+          toast(`Leg #${legId} closing in background via Limit Chase…`);
           await Promise.all([loadBaskets(), loadAlerts(), loadStatus()]);
         } catch (err) {
           toast(`Limit close leg failed: ${err.message}`, "err");
@@ -1886,10 +2040,18 @@
         await loadFrvp(true);
       }
     }, 15000);
+    // Adaptive basket polling: every 2.5s while any basket is OPENING/CLOSING, else every 6s
+    let basketPollTicks = 0;
     setInterval(() => {
-      loadBaskets();
-      loadAlerts();
-    }, 6000);
+      basketPollTicks += 1;
+      const hasTransition = (state.baskets || []).some(
+        (b) => b.status === "OPENING" || b.status === "CLOSING"
+      );
+      if (hasTransition || basketPollTicks % 2 === 0) {
+        loadBaskets();
+        loadAlerts();
+      }
+    }, 3000);
     setInterval(() => loadScanner(false), 45000);
     setInterval(() => load3fSignal(false), 60000);
     setInterval(() => {

@@ -803,3 +803,62 @@ async def test_close_basket_handles_blofin_102022_already_closed_cleanly(tmp_pat
     alerts = await db.list_alerts(only_unacknowledged=True)
     assert not any(a["severity"] == "CRITICAL" for a in alerts)
     await db.close()
+
+
+@pytest.mark.asyncio
+async def test_dual_baskets_and_background_limit_chase_open_and_close(tmp_path):
+    import asyncio as _asyncio
+    from app.models import ExecuteDualBasketRequest
+
+    db = Database(tmp_path / "test_dual_bg.db")
+    await db.connect()
+    settings = Settings(
+        dry_run=False,
+        blofin_api_key="k",
+        blofin_secret="s",
+        blofin_password="p",
+        chase_poll_sec=0.3,
+        chase_timeout_sec=120.0,
+    )
+    adapter = MockAdapter(fill_limit_immediately=True)
+    scanner = MarketScanner(adapter=adapter, settings=settings)  # type: ignore[arg-type]
+    executor = BasketExecutor(adapter=adapter, db=db, scanner=scanner, settings=settings)  # type: ignore[arg-type]
+
+    # 1) Open BOTH Long + Short baskets in background -> returns immediately with status OPENING
+    baskets = await executor.execute_dual_baskets(
+        ExecuteDualBasketRequest(
+            long_symbols=["SOL/USDT:USDT"],
+            short_symbols=["SUI/USDT:USDT"],
+            sl_pct=7.0,
+            leverage=7,
+            auto_tp_enabled=False,
+            entry_mode="limit_chase",
+        ),
+        background=True,
+    )
+    assert len(baskets) == 2
+    assert baskets[0].direction == "long" and baskets[0].status == "OPENING"
+    assert baskets[1].direction == "short" and baskets[1].status == "OPENING"
+    assert len(executor._bg_tasks) == 1
+
+    # While OPENING, reconciler must not touch them
+    assert await executor.reconcile_open_live_legs() == 0
+
+    # Wait for background open task to complete
+    await _asyncio.gather(*list(executor._bg_tasks))
+
+    long_b = await executor.get_enriched_basket(baskets[0].id)
+    short_b = await executor.get_enriched_basket(baskets[1].id)
+    assert long_b.status == "OPEN" and long_b.legs[0].sl_protected is True
+    assert short_b.status == "OPEN" and short_b.legs[0].sl_protected is True
+
+    # 2) Close Long basket via background limit_chase -> returns immediately with status CLOSING
+    closing = await executor.close_basket(long_b.id, close_mode="limit_chase", background=True)
+    assert closing.status == "CLOSING"
+
+    # Wait for background close task to finish
+    await _asyncio.gather(*list(executor._bg_tasks))
+    closed_b = await executor.get_enriched_basket(long_b.id)
+    assert closed_b.status == "CLOSED"
+    assert closed_b.legs[0].status == "CLOSED"
+    await db.close()

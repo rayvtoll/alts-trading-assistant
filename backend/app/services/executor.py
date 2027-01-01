@@ -14,9 +14,13 @@ from app.exchange.blofin import BloFinAdapter
 from app.models import (
     BasketLegRecord,
     BasketRecord,
+    DualPreviewRequest,
+    DualPreviewResponse,
     ExecuteBasketRequest,
+    ExecuteDualBasketRequest,
     PortfolioTPStatus,
     PreviewLeg,
+    SizingPreviewRequest,
     SizingPreviewResponse,
     UpdatePortfolioTPRequest,
 )
@@ -63,6 +67,55 @@ class BasketExecutor:
         self._portfolio_tp_lock = asyncio.Lock()
         self._portfolio_tp_in_progress = False
         self._cached_equity: tuple[float, str, float] = (0.0, "dry_run_default", 0.0)
+        self._busy_basket_ids: set[int] = set()
+        self._busy_leg_ids: set[int] = set()
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
+
+    def _spawn_bg(self, coro: Any) -> asyncio.Task[Any]:
+        task = asyncio.create_task(coro)
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+        return task
+
+    async def shutdown_background_tasks(self) -> None:
+        if not self._bg_tasks:
+            return
+        tasks = list(self._bg_tasks)
+        for t in tasks:
+            t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def recover_interrupted_transitions(self) -> None:
+        """On startup, reset any legs left stuck in CLOSING/OPENING from an unclean prior shutdown."""
+        open_baskets = await self.db.list_baskets(include_closed=False)
+        for b in open_baskets:
+            touched = False
+            for leg in b["legs"]:
+                if leg["status"] == "CLOSING":
+                    await self.db.update_leg(leg["id"], {"status": "OPEN"})
+                    touched = True
+                elif leg["status"] == "OPENING":
+                    await self.db.update_leg(
+                        leg["id"],
+                        {
+                            "status": "FAILED",
+                            "contracts": 0.0,
+                            "remaining_contracts": 0.0,
+                            "sl_error": "Interrupted by server restart during background opening.",
+                        },
+                    )
+                    touched = True
+            if touched:
+                await self.db.refresh_basket_status(b["id"])
+
+    async def _save_leg_result(
+        self, placeholder_leg_id: Optional[int], payload: dict[str, Any]
+    ) -> int:
+        if placeholder_leg_id is not None:
+            upd = {k: v for k, v in payload.items() if k not in ("basket_id", "symbol", "base", "direction")}
+            await self.db.update_leg(placeholder_leg_id, upd)
+            return placeholder_leg_id
+        return await self.db.create_leg(payload)
 
     # ------------------------------------------------------------------
     # Preview
@@ -110,20 +163,55 @@ class BasketExecutor:
             token_warnings=warnings_map,
         )
 
-    # ------------------------------------------------------------------
-    # Execute Basket (Concurrent Multi-Leg)
-    # ------------------------------------------------------------------
+    async def preview_dual_baskets(self, req: DualPreviewRequest) -> DualPreviewResponse:
+        long_req = SizingPreviewRequest(
+            symbols=req.long_symbols,
+            direction="long",
+            total_risk_pct=req.total_risk_pct,
+            sl_pct=req.sl_pct,
+            leverage=req.leverage,
+            auto_tp_enabled=req.auto_tp_enabled,
+            tp_sl_multiplier=req.tp_sl_multiplier,
+            entry_mode=req.entry_mode,
+            equity_override_usdt=req.equity_override_usdt,
+        )
+        short_req = SizingPreviewRequest(
+            symbols=req.short_symbols,
+            direction="short",
+            total_risk_pct=req.total_risk_pct,
+            sl_pct=req.sl_pct,
+            leverage=req.leverage,
+            auto_tp_enabled=req.auto_tp_enabled,
+            tp_sl_multiplier=req.tp_sl_multiplier,
+            entry_mode=req.entry_mode,
+            equity_override_usdt=req.equity_override_usdt,
+        )
+        long_prev, short_prev = await asyncio.gather(
+            self.preview_basket(long_req),
+            self.preview_basket(short_req),
+        )
+        combined_errors = [f"[LONG] {e}" for e in long_prev.blocking_errors] + [
+            f"[SHORT] {e}" for e in short_prev.blocking_errors
+        ]
+        combined_margin = round(long_prev.total_margin_usd + short_prev.total_margin_usd, 2)
+        eq = long_prev.equity_usdt
+        return DualPreviewResponse(
+            long_preview=long_prev,
+            short_preview=short_prev,
+            equity_usdt=eq,
+            equity_source=long_prev.equity_source,
+            per_basket_risk_pct=req.total_risk_pct,
+            combined_risk_usd=round(long_prev.total_risk_usd + short_prev.total_risk_usd, 2),
+            combined_notional_usd=round(long_prev.total_notional_usd + short_prev.total_notional_usd, 2),
+            combined_margin_usd=combined_margin,
+            combined_margin_pct_of_equity=round((combined_margin / eq) * 100.0, 2) if eq > 0 else 0.0,
+            dry_run=long_prev.dry_run,
+            blocking_errors=combined_errors,
+        )
 
-    async def execute_basket(self, req: ExecuteBasketRequest) -> BasketRecord:
-        preview = await self.preview_basket(req)
-        if preview.blocking_errors:
-            raise ValueError("; ".join(preview.blocking_errors))
-
-        # Safety check: verify BTC is never in the list
-        for leg in preview.legs:
-            assert_not_btc(leg.symbol, action="execute_basket")
-
-        # In live mode, require credentials and warn if Hedge Mode was confirmed false
+    def _validate_live_execution_preconditions(self, legs: list[PreviewLeg], action: str) -> None:
+        for leg in legs:
+            assert_not_btc(leg.symbol, action=action)
         if not self.settings.dry_run:
             if not self.settings.has_credentials:
                 raise RuntimeError("DRY_RUN=false but BloFin API credentials are missing in .env.")
@@ -133,61 +221,87 @@ class BasketExecutor:
                     f"Blocked live execution: BloFin account is in '{hm.get('mode')}', expected Hedge Mode ('long_short_mode')."
                 )
 
+    async def _create_opening_basket_with_placeholders(
+        self,
+        direction: str,
+        leverage: int,
+        sl_pct: float,
+        auto_tp_enabled: bool,
+        tp_sl_multiplier: float,
+        auto_manage_mode: str,
+        entry_mode: str,
+        note: str,
+        preview: SizingPreviewResponse,
+        with_placeholders: bool,
+    ) -> tuple[int, list[Optional[int]]]:
         basket_id = await self.db.create_basket(
-            direction=req.direction,
+            direction=direction,
             dry_run=self.settings.dry_run,
-            leverage=req.leverage,
-            sl_pct=req.sl_pct,
-            tp_sl_multiplier=req.tp_sl_multiplier if req.auto_tp_enabled else None,
-            auto_manage_mode=req.auto_manage_mode,
-            note=req.note,
+            leverage=leverage,
+            sl_pct=sl_pct,
+            tp_sl_multiplier=tp_sl_multiplier if auto_tp_enabled else None,
+            auto_manage_mode=auto_manage_mode,
+            note=note,
+            status="OPENING" if with_placeholders else "OPEN",
         )
-
-        chase_timeout = req.chase_timeout_sec or self.settings.chase_timeout_sec
-        chase_drift = req.chase_max_drift_pct or self.settings.chase_max_drift_pct
-        chase_fallback = (
-            req.chase_fallback_market
-            if req.chase_fallback_market is not None
-            else self.settings.chase_fallback_market
-        )
-
         await self.db.log_audit(
             "BASKET_EXECUTE_START",
             {
                 "dry_run": self.settings.dry_run,
-                "direction": req.direction,
+                "direction": direction,
                 "symbols": [l.symbol for l in preview.legs],
-                "leverage": req.leverage,
-                "sl_pct": req.sl_pct,
-                "auto_tp_enabled": req.auto_tp_enabled,
-                "tp_sl_multiplier": req.tp_sl_multiplier,
-                "auto_manage_mode": req.auto_manage_mode,
-                "entry_mode": req.entry_mode,
+                "leverage": leverage,
+                "sl_pct": sl_pct,
+                "auto_tp_enabled": auto_tp_enabled,
+                "tp_sl_multiplier": tp_sl_multiplier,
+                "auto_manage_mode": auto_manage_mode,
+                "entry_mode": entry_mode,
+                "background": with_placeholders,
             },
             basket_id=basket_id,
         )
-
-        # Stagger leg starts slightly (0.25s apart in live mode) so 5 legs don't slam
-        # BloFin's per-second rate limit simultaneously during leverage/order/poll loops
-        async def _staggered_exec(idx: int, leg: PreviewLeg) -> None:
-            if not self.settings.dry_run and idx > 0:
-                await asyncio.sleep(0.25 * idx)
-            await self._execute_single_leg(
-                basket_id=basket_id,
-                leg=leg,
-                leverage=req.leverage,
-                sl_pct=req.sl_pct,
-                auto_tp_enabled=req.auto_tp_enabled,
-                tp_sl_multiplier=req.tp_sl_multiplier,
-                entry_mode=req.entry_mode,
-                chase_timeout=chase_timeout,
-                chase_drift=chase_drift,
-                chase_fallback=chase_fallback,
+        placeholder_ids: list[Optional[int]] = []
+        if with_placeholders:
+            now = time.time()
+            for leg in preview.legs:
+                pid = await self.db.create_leg(
+                    {
+                        "basket_id": basket_id,
+                        "symbol": leg.symbol,
+                        "base": leg.base,
+                        "direction": leg.direction,
+                        "status": "OPENING",
+                        "entry_mode_used": f"{entry_mode}_chasing",
+                        "contracts": leg.contracts,
+                        "remaining_contracts": leg.contracts,
+                        "contract_size": leg.contract_size,
+                        "entry_price": leg.price,
+                        "notional_usd": leg.notional_usd,
+                        "isolated_margin_usd": leg.isolated_margin_usd,
+                        "leverage": leverage,
+                        "sl_price": leg.sl_price,
+                        "sl_order_id": None,
+                        "sl_protected": 0,
+                        "sl_error": None,
+                        "tp_price": leg.tp_price,
+                        "tp_order_id": None,
+                        "be_moved": 0,
+                        "scaled_out": 0,
+                        "realized_pnl_usd": 0.0,
+                        "opened_at": now,
+                    }
+                )
+                placeholder_ids.append(pid)
+            await self.db.update_basket_totals(
+                basket_id,
+                round(preview.total_margin_usd, 2),
+                round(preview.total_notional_usd, 2),
             )
+        else:
+            placeholder_ids = [None] * len(preview.legs)
+        return basket_id, placeholder_ids
 
-        await asyncio.gather(*(_staggered_exec(i, leg) for i, leg in enumerate(preview.legs)))
-
-        # Recompute actual basket totals from filled legs
+    async def _finalize_basket_after_open(self, basket_id: int) -> None:
         b_raw = await self.db.get_basket(basket_id)
         if b_raw:
             tot_margin = sum(
@@ -199,7 +313,184 @@ class BasketExecutor:
             await self.db.update_basket_totals(basket_id, round(tot_margin, 2), round(tot_notional, 2))
             await self.db.refresh_basket_status(basket_id)
 
+    # ------------------------------------------------------------------
+    # Execute Basket (Single or Dual Long+Short, Sync or Background)
+    # ------------------------------------------------------------------
+
+    async def execute_basket(
+        self, req: ExecuteBasketRequest, background: bool = False
+    ) -> BasketRecord:
+        preview = await self.preview_basket(req)
+        if preview.blocking_errors:
+            raise ValueError("; ".join(preview.blocking_errors))
+
+        self._validate_live_execution_preconditions(preview.legs, action="execute_basket")
+
+        chase_timeout = req.chase_timeout_sec or self.settings.chase_timeout_sec
+        chase_drift = req.chase_max_drift_pct or self.settings.chase_max_drift_pct
+        chase_fallback = (
+            req.chase_fallback_market
+            if req.chase_fallback_market is not None
+            else self.settings.chase_fallback_market
+        )
+
+        basket_id, placeholder_ids = await self._create_opening_basket_with_placeholders(
+            direction=req.direction,
+            leverage=req.leverage,
+            sl_pct=req.sl_pct,
+            auto_tp_enabled=req.auto_tp_enabled,
+            tp_sl_multiplier=req.tp_sl_multiplier,
+            auto_manage_mode=req.auto_manage_mode,
+            entry_mode=req.entry_mode,
+            note=req.note,
+            preview=preview,
+            with_placeholders=background,
+        )
+
+        async def _run_all() -> None:
+            self._busy_basket_ids.add(basket_id)
+            for pid in placeholder_ids:
+                if pid is not None:
+                    self._busy_leg_ids.add(pid)
+            try:
+                async def _staggered_exec(idx: int, leg: PreviewLeg, pid: Optional[int]) -> None:
+                    if not self.settings.dry_run and idx > 0:
+                        await asyncio.sleep(0.25 * idx)
+                    await self._execute_single_leg(
+                        basket_id=basket_id,
+                        leg=leg,
+                        leverage=req.leverage,
+                        sl_pct=req.sl_pct,
+                        auto_tp_enabled=req.auto_tp_enabled,
+                        tp_sl_multiplier=req.tp_sl_multiplier,
+                        entry_mode=req.entry_mode,
+                        chase_timeout=chase_timeout,
+                        chase_drift=chase_drift,
+                        chase_fallback=chase_fallback,
+                        placeholder_leg_id=pid,
+                    )
+
+                await asyncio.gather(
+                    *(_staggered_exec(i, leg, pid) for i, (leg, pid) in enumerate(zip(preview.legs, placeholder_ids)))
+                )
+                await self._finalize_basket_after_open(basket_id)
+            except Exception as exc:
+                logger.exception("Background open failed on basket #%d: %s", basket_id, exc)
+                await self._finalize_basket_after_open(basket_id)
+            finally:
+                self._busy_basket_ids.discard(basket_id)
+                for pid in placeholder_ids:
+                    if pid is not None:
+                        self._busy_leg_ids.discard(pid)
+
+        if background:
+            self._spawn_bg(_run_all())
+            return await self.get_enriched_basket(basket_id)
+
+        await _run_all()
         return await self.get_enriched_basket(basket_id)
+
+    async def execute_dual_baskets(
+        self, req: ExecuteDualBasketRequest, background: bool = True
+    ) -> list[BasketRecord]:
+        """Open BOTH a LONG basket and a SHORT basket concurrently (staggered safely across all 10 legs)."""
+        dual_preview = await self.preview_dual_baskets(req)
+        if dual_preview.blocking_errors:
+            raise ValueError("; ".join(dual_preview.blocking_errors))
+
+        all_legs = list(dual_preview.long_preview.legs) + list(dual_preview.short_preview.legs)
+        self._validate_live_execution_preconditions(all_legs, action="execute_dual_baskets")
+
+        chase_timeout = req.chase_timeout_sec or self.settings.chase_timeout_sec
+        chase_drift = req.chase_max_drift_pct or self.settings.chase_max_drift_pct
+        chase_fallback = (
+            req.chase_fallback_market
+            if req.chase_fallback_market is not None
+            else self.settings.chase_fallback_market
+        )
+
+        long_id, long_pids = await self._create_opening_basket_with_placeholders(
+            direction="long",
+            leverage=req.leverage,
+            sl_pct=req.sl_pct,
+            auto_tp_enabled=req.auto_tp_enabled,
+            tp_sl_multiplier=req.tp_sl_multiplier,
+            auto_manage_mode=req.auto_manage_mode,
+            entry_mode=req.entry_mode,
+            note=req.note,
+            preview=dual_preview.long_preview,
+            with_placeholders=background,
+        )
+        short_id, short_pids = await self._create_opening_basket_with_placeholders(
+            direction="short",
+            leverage=req.leverage,
+            sl_pct=req.sl_pct,
+            auto_tp_enabled=req.auto_tp_enabled,
+            tp_sl_multiplier=req.tp_sl_multiplier,
+            auto_manage_mode=req.auto_manage_mode,
+            entry_mode=req.entry_mode,
+            note=req.note,
+            preview=dual_preview.short_preview,
+            with_placeholders=background,
+        )
+
+        combined_jobs: list[tuple[int, PreviewLeg, Optional[int]]] = [
+            (long_id, leg, pid) for leg, pid in zip(dual_preview.long_preview.legs, long_pids)
+        ] + [
+            (short_id, leg, pid) for leg, pid in zip(dual_preview.short_preview.legs, short_pids)
+        ]
+
+        async def _run_dual() -> None:
+            self._busy_basket_ids.update((long_id, short_id))
+            for _, _, pid in combined_jobs:
+                if pid is not None:
+                    self._busy_leg_ids.add(pid)
+            try:
+                async def _staggered(idx: int, bid: int, leg: PreviewLeg, pid: Optional[int]) -> None:
+                    if not self.settings.dry_run and idx > 0:
+                        await asyncio.sleep(0.25 * idx)
+                    await self._execute_single_leg(
+                        basket_id=bid,
+                        leg=leg,
+                        leverage=req.leverage,
+                        sl_pct=req.sl_pct,
+                        auto_tp_enabled=req.auto_tp_enabled,
+                        tp_sl_multiplier=req.tp_sl_multiplier,
+                        entry_mode=req.entry_mode,
+                        chase_timeout=chase_timeout,
+                        chase_drift=chase_drift,
+                        chase_fallback=chase_fallback,
+                        placeholder_leg_id=pid,
+                    )
+
+                await asyncio.gather(
+                    *(_staggered(i, bid, leg, pid) for i, (bid, leg, pid) in enumerate(combined_jobs))
+                )
+                await self._finalize_basket_after_open(long_id)
+                await self._finalize_basket_after_open(short_id)
+            except Exception as exc:
+                logger.exception("Background dual open failed on baskets #%d/#%d: %s", long_id, short_id, exc)
+                await self._finalize_basket_after_open(long_id)
+                await self._finalize_basket_after_open(short_id)
+            finally:
+                self._busy_basket_ids.discard(long_id)
+                self._busy_basket_ids.discard(short_id)
+                for _, _, pid in combined_jobs:
+                    if pid is not None:
+                        self._busy_leg_ids.discard(pid)
+
+        if background:
+            self._spawn_bg(_run_dual())
+            return [
+                await self.get_enriched_basket(long_id),
+                await self.get_enriched_basket(short_id),
+            ]
+
+        await _run_dual()
+        return [
+            await self.get_enriched_basket(long_id),
+            await self.get_enriched_basket(short_id),
+        ]
 
     async def _execute_single_leg(
         self,
@@ -213,6 +504,7 @@ class BasketExecutor:
         chase_timeout: float,
         chase_drift: float,
         chase_fallback: bool,
+        placeholder_leg_id: Optional[int] = None,
     ) -> None:
         sym = leg.symbol
         direction = leg.direction
@@ -243,7 +535,8 @@ class BasketExecutor:
             notional = round(leg.contracts * leg.contract_size * fill_price, 2)
             margin = round(notional / leverage, 2)
 
-            await self.db.create_leg(
+            await self._save_leg_result(
+                placeholder_leg_id,
                 {
                     "basket_id": basket_id,
                     "symbol": sym,
@@ -268,7 +561,7 @@ class BasketExecutor:
                     "scaled_out": 0,
                     "realized_pnl_usd": 0.0,
                     "opened_at": now,
-                }
+                },
             )
             await self.db.log_audit(
                 "LEG_OPENED_DRY_RUN",
@@ -311,7 +604,8 @@ class BasketExecutor:
                 mode_used = "market"
 
             if filled_contracts <= 0:
-                await self.db.create_leg(
+                await self._save_leg_result(
+                    placeholder_leg_id,
                     {
                         "basket_id": basket_id,
                         "symbol": sym,
@@ -336,7 +630,7 @@ class BasketExecutor:
                         "scaled_out": 0,
                         "realized_pnl_usd": 0.0,
                         "opened_at": now,
-                    }
+                    },
                 )
                 return
 
@@ -368,7 +662,8 @@ class BasketExecutor:
             margin = round(notional / leverage, 2)
             status = "OPEN" if sl_protected else "UNPROTECTED"
 
-            leg_id = await self.db.create_leg(
+            leg_id = await self._save_leg_result(
+                placeholder_leg_id,
                 {
                     "basket_id": basket_id,
                     "symbol": sym,
@@ -393,7 +688,7 @@ class BasketExecutor:
                     "scaled_out": 0,
                     "realized_pnl_usd": 0.0,
                     "opened_at": now,
-                }
+                },
             )
 
             # User preference: leave open + raise prominent red alert banner if SL fails!
@@ -428,7 +723,8 @@ class BasketExecutor:
 
         except Exception as exc:
             logger.exception("Leg execution failed for %s: %s", sym, exc)
-            await self.db.create_leg(
+            await self._save_leg_result(
+                placeholder_leg_id,
                 {
                     "basket_id": basket_id,
                     "symbol": sym,
@@ -453,7 +749,7 @@ class BasketExecutor:
                     "scaled_out": 0,
                     "realized_pnl_usd": 0.0,
                     "opened_at": now,
-                }
+                },
             )
             await self.db.create_alert(
                 severity="WARNING",
@@ -884,23 +1180,52 @@ class BasketExecutor:
         return await self.get_enriched_basket(basket_id)
 
     async def close_single_leg(
-        self, leg_id: int, close_mode: str = "market"
+        self, leg_id: int, close_mode: str = "market", background: bool = False
     ) -> BasketRecord:
         leg = await self.db.get_leg(leg_id)
         if not leg:
             raise ValueError(f"Leg {leg_id} not found.")
-        b = await self.db.get_basket(leg["basket_id"])
+        basket_id = int(leg["basket_id"])
+        if leg_id in self._busy_leg_ids or basket_id in self._busy_basket_ids:
+            raise RuntimeError(f"Leg #{leg_id} (Basket #{basket_id}) is already opening or closing in the background.")
+        b = await self.db.get_basket(basket_id)
         is_dry = bool(b["dry_run"]) if b else self.settings.dry_run
-        await self._close_leg_internal(leg, is_dry=is_dry, close_mode=close_mode)
-        await self.db.refresh_basket_status(leg["basket_id"])
-        return await self.get_enriched_basket(leg["basket_id"])
+        prev_status = str(leg["status"])
+
+        async def _run_close_leg() -> None:
+            self._busy_leg_ids.add(leg_id)
+            try:
+                await self._close_leg_internal(leg, is_dry=is_dry, close_mode=close_mode)
+            except Exception as exc:
+                logger.exception("Background close failed for leg #%d: %s", leg_id, exc)
+                await self.db.update_leg(leg_id, {"status": prev_status})
+                await self.db.create_alert(
+                    severity="WARNING",
+                    message=f"Close ({close_mode}) failed for {leg['base']} (leg #{leg_id}): {exc}",
+                    symbol=leg["symbol"],
+                    basket_id=basket_id,
+                )
+            finally:
+                await self.db.refresh_basket_status(basket_id)
+                self._busy_leg_ids.discard(leg_id)
+
+        if background:
+            await self.db.update_leg(leg_id, {"status": "CLOSING"})
+            await self.db.refresh_basket_status(basket_id)
+            self._spawn_bg(_run_close_leg())
+            return await self.get_enriched_basket(basket_id)
+
+        await _run_close_leg()
+        return await self.get_enriched_basket(basket_id)
 
     async def close_basket(
-        self, basket_id: int, close_mode: str = "market"
+        self, basket_id: int, close_mode: str = "market", background: bool = False
     ) -> BasketRecord:
         b = await self.db.get_basket(basket_id)
         if not b:
             raise ValueError(f"Basket {basket_id} not found.")
+        if basket_id in self._busy_basket_ids:
+            raise RuntimeError(f"Basket #{basket_id} is already opening or closing in the background.")
 
         is_dry = bool(b["dry_run"]) or self.settings.dry_run
         open_legs = [
@@ -908,19 +1233,52 @@ class BasketExecutor:
             for leg in b["legs"]
             if leg["status"] in ("OPEN", "UNPROTECTED") and leg["remaining_contracts"] > 0
         ]
+        if not open_legs:
+            await self.db.refresh_basket_status(basket_id)
+            return await self.get_enriched_basket(basket_id)
 
-        async def _staggered_close(idx: int, leg: dict[str, Any]) -> None:
-            if not is_dry and idx > 0:
-                await asyncio.sleep(0.25 * idx)
-            await self._close_leg_internal(leg, is_dry=is_dry, close_mode=close_mode)
+        prev_statuses = {int(l["id"]): str(l["status"]) for l in open_legs}
+        leg_ids = list(prev_statuses.keys())
 
-        await asyncio.gather(*(_staggered_close(i, leg) for i, leg in enumerate(open_legs)))
-        await self.db.refresh_basket_status(basket_id)
-        await self.db.log_audit(
-            "BASKET_CLOSED",
-            {"basket_id": basket_id, "close_mode": close_mode},
-            basket_id=basket_id,
-        )
+        async def _run_close_basket() -> None:
+            self._busy_basket_ids.add(basket_id)
+            self._busy_leg_ids.update(leg_ids)
+            try:
+                async def _staggered_close(idx: int, leg: dict[str, Any]) -> None:
+                    if not is_dry and idx > 0:
+                        await asyncio.sleep(0.25 * idx)
+                    try:
+                        await self._close_leg_internal(leg, is_dry=is_dry, close_mode=close_mode)
+                    except Exception as exc:
+                        logger.exception("Close (%s) failed on leg #%d: %s", close_mode, leg["id"], exc)
+                        await self.db.update_leg(leg["id"], {"status": prev_statuses[int(leg["id"])]})
+                        await self.db.create_alert(
+                            severity="WARNING",
+                            message=f"Close ({close_mode}) failed on {leg['base']} (Basket #{basket_id}): {exc}",
+                            symbol=leg["symbol"],
+                            basket_id=basket_id,
+                        )
+
+                await asyncio.gather(*(_staggered_close(i, leg) for i, leg in enumerate(open_legs)))
+                await self.db.refresh_basket_status(basket_id)
+                await self.db.log_audit(
+                    "BASKET_CLOSED",
+                    {"basket_id": basket_id, "close_mode": close_mode, "background": background},
+                    basket_id=basket_id,
+                )
+            finally:
+                self._busy_basket_ids.discard(basket_id)
+                for lid in leg_ids:
+                    self._busy_leg_ids.discard(lid)
+
+        if background:
+            for lid in leg_ids:
+                await self.db.update_leg(lid, {"status": "CLOSING"})
+            await self.db.refresh_basket_status(basket_id)
+            self._spawn_bg(_run_close_basket())
+            return await self.get_enriched_basket(basket_id)
+
+        await _run_close_basket()
         return await self.get_enriched_basket(basket_id)
 
     async def _run_limit_chase_close(
@@ -1264,8 +1622,11 @@ class BasketExecutor:
         candidates = [
             (b["id"], leg)
             for b in live_open_baskets
+            if b["id"] not in self._busy_basket_ids
+            and b["status"] not in ("OPENING", "CLOSING")
             for leg in b["legs"]
             if leg["status"] in ("OPEN", "UNPROTECTED")
+            and leg["id"] not in self._busy_leg_ids
             and float(leg["remaining_contracts"]) > 0
             and (now - float(leg["opened_at"])) > 15.0  # avoid racing mid-execution entries
         ]
@@ -1458,7 +1819,13 @@ class BasketExecutor:
         Returns count of actions taken.
         """
         open_baskets = await self.db.list_baskets(include_closed=False)
-        managed = [b for b in open_baskets if (b.get("auto_manage_mode") or "none") != "none"]
+        managed = [
+            b
+            for b in open_baskets
+            if (b.get("auto_manage_mode") or "none") != "none"
+            and b["id"] not in self._busy_basket_ids
+            and b["status"] not in ("OPENING", "CLOSING")
+        ]
         if not managed:
             return 0
 
@@ -1734,7 +2101,7 @@ class BasketExecutor:
             leg["symbol"]
             for b in baskets
             for leg in b["legs"]
-            if leg["status"] in ("OPEN", "UNPROTECTED")
+            if leg["status"] in ("OPEN", "UNPROTECTED", "CLOSING")
         }
         price_map = await self._fetch_prices_bulk(open_syms)
         return [self._hydrate_basket(b, price_map) for b in baskets]
@@ -1746,7 +2113,7 @@ class BasketExecutor:
         open_syms = {
             leg["symbol"]
             for leg in b["legs"]
-            if leg["status"] in ("OPEN", "UNPROTECTED")
+            if leg["status"] in ("OPEN", "UNPROTECTED", "CLOSING")
         }
         price_map = await self._fetch_prices_bulk(open_syms)
         return self._hydrate_basket(b, price_map)
@@ -1784,7 +2151,7 @@ class BasketExecutor:
             upnl_pct: Optional[float] = None
             dist_sl: Optional[float] = None
 
-            if l["status"] in ("OPEN", "UNPROTECTED") and cur_px and l["entry_price"] > 0:
+            if l["status"] in ("OPEN", "UNPROTECTED", "CLOSING") and cur_px and l["entry_price"] > 0:
                 sign = 1.0 if l["direction"] == "long" else -1.0
                 upnl_usd = round(
                     sign * (cur_px - l["entry_price"]) * l["remaining_contracts"] * l["contract_size"],
@@ -2010,6 +2377,13 @@ class BasketExecutor:
                         "PORTFOLIO_AUTO_TP_ALL_CLOSED",
                         {"closed_tracked_ids": tracked_ids},
                     )
+                return 0
+
+            # Safety: skip if any tracked basket is currently OPENING or CLOSING in background
+            if any(
+                b.id in self._busy_basket_ids or b.status in ("OPENING", "CLOSING")
+                for b in open_baskets
+            ):
                 return 0
 
             # Safety: require live current_price on every active leg so a missing price
