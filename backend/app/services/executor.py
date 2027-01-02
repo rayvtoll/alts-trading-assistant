@@ -1554,8 +1554,18 @@ class BasketExecutor:
                     if fee_obj.get("cost"):
                         close_fee_usd = abs(float(fee_obj["cost"]))
 
-            # Fetch BloFin's exact settled net realizedPnl (includes entry+exit fees & funding)
-            if hasattr(self.adapter, "fetch_closed_position_pnl"):
+            # Fetch BloFin's exact settled net realizedPnl ONLY for non-overlapping legs!
+            # When 2+ baskets share (symbol, direction), BloFin merges them into one position
+            # whose positions-history openAveragePrice / realizedPnl is the MERGED value across
+            # all overlapping baskets — using it would corrupt the earlier basket's entry & PnL.
+            is_overlapping = await self.db.has_overlapping_leg(
+                symbol=sym,
+                direction=leg["direction"],
+                exclude_leg_id=int(leg["id"]),
+                opened_at=float(leg["opened_at"]),
+                closed_at=time.time(),
+            )
+            if not is_overlapping and hasattr(self.adapter, "fetch_closed_position_pnl"):
                 await asyncio.sleep(0.5)
                 pos_hist = await self.adapter.fetch_closed_position_pnl(
                     symbol=sym,
@@ -1643,14 +1653,24 @@ class BasketExecutor:
             logger.warning("Reconciliation aborted (fetch_open_positions error): %s", exc)
             return 0
 
-        live_open_keys = {
-            (
+        live_open_qty: dict[tuple[str, str], float] = {}
+        for p in open_pos:
+            qty = abs(float(p.get("contracts") or 0.0))
+            if qty <= 0:
+                continue
+            key = (
                 str(p.get("symbol") or ""),
                 str((p.get("info") or {}).get("positionSide") or p.get("side") or "").lower(),
             )
-            for p in open_pos
-            if abs(float(p.get("contracts") or 0.0)) > 0
-        }
+            live_open_qty[key] = live_open_qty.get(key, 0.0) + qty
+
+        # Sum total tracked contracts per (symbol, direction) across ALL live open/unprotected legs
+        tracked_total_qty: dict[tuple[str, str], float] = {}
+        for b in live_open_baskets:
+            for leg in b["legs"]:
+                if leg["status"] in ("OPEN", "UNPROTECTED") and float(leg["remaining_contracts"]) > 0:
+                    k = (leg["symbol"], leg["direction"].lower())
+                    tracked_total_qty[k] = tracked_total_qty.get(k, 0.0) + float(leg["remaining_contracts"])
 
         auto_closed = 0
         touched_baskets: set[int] = set()
@@ -1658,9 +1678,80 @@ class BasketExecutor:
         for basket_id, leg in candidates:
             sym = leg["symbol"]
             direction = leg["direction"].lower()
-            if (sym, direction) in live_open_keys:
+            key = (sym, direction)
+            live_qty = live_open_qty.get(key, 0.0)
+
+            # Case 1: Position still open on BloFin (e.g. overlapping same-side baskets).
+            # Only inspect individual leg SL/TP fill history when total tracked contracts
+            # EXCEED live BloFin contracts (meaning at least one overlapping leg closed!).
+            if live_qty > 0:
+                if tracked_total_qty.get(key, 0.0) <= live_qty + 1e-6:
+                    continue
+                if not hasattr(self.adapter, "fetch_filled_close_order"):
+                    continue
+                fill_match = await self.adapter.fetch_filled_close_order(
+                    symbol=sym,
+                    sl_order_id=leg.get("sl_order_id"),
+                    tp_order_id=leg.get("tp_order_id"),
+                )
+                if fill_match is None:
+                    continue
+
+                # Confirmed: THIS exact leg's SL or TP filled on BloFin while sibling basket remains open!
+                # Cancel only this leg's opposite resting order (never touch sibling baskets' orders!).
+                if fill_match["reason"] == "SL":
+                    if leg.get("tp_order_id"):
+                        await self.adapter.cancel_order_safe(leg["tp_order_id"], sym)
+                else:
+                    await self._cancel_leg_sl(leg)
+
+                entry_px = float(leg["entry_price"])
+                exit_px = float(fill_match.get("avg_price") or entry_px)
+                rem = float(leg["remaining_contracts"])
+                cs = float(leg["contract_size"])
+                sign = 1.0 if direction == "long" else -1.0
+                gross = sign * (exit_px - entry_px) * rem * cs
+                exit_fee = abs(float(fill_match.get("fee_usd") or 0.0))
+                est_open_fee = (
+                    0.0002 if "maker" in str(leg.get("entry_mode_used") or "") else 0.0006
+                ) * float(leg["notional_usd"])
+                settled_pnl = round(float(leg.get("realized_pnl_usd") or 0.0) + gross - exit_fee - est_open_fee, 2)
+                closed_ts = (
+                    float(fill_match["closed_at_ts"])
+                    if float(fill_match.get("closed_at_ts") or 0.0) > 0
+                    else time.time()
+                )
+
+                await self.db.update_leg(
+                    leg["id"],
+                    {
+                        "status": "CLOSED",
+                        "remaining_contracts": 0.0,
+                        "realized_pnl_usd": settled_pnl,
+                        "closed_at": closed_ts,
+                    },
+                )
+                await self.db.acknowledge_leg_alerts(leg["id"])
+                await self.db.log_audit(
+                    "LEG_AUTO_CLOSED_EXCHANGE",
+                    {
+                        "reason": fill_match["reason"],
+                        "order_id": fill_match.get("order_id"),
+                        "algo_id": fill_match.get("algo_id"),
+                        "settled_pnl_usd": settled_pnl,
+                        "close_avg_price": exit_px,
+                        "fee_usd": -round(exit_fee + est_open_fee, 4),
+                        "overlapping_sibling_still_open": True,
+                    },
+                    symbol=sym,
+                    basket_id=basket_id,
+                )
+                tracked_total_qty[key] = max(0.0, tracked_total_qty.get(key, 0.0) - rem)
+                auto_closed += 1
+                touched_baskets.add(basket_id)
                 continue
 
+            # Case 2: Position completely gone on BloFin (live_qty == 0).
             # Require positive proof of closure from BloFin's positions-history before touching DB or orders!
             if not hasattr(self.adapter, "fetch_closed_position_pnl"):
                 continue
@@ -1709,17 +1800,49 @@ class BasketExecutor:
                 await self.adapter.cancel_order_safe(leg["tp_order_id"], sym)
             await self._cancel_leg_sl(leg)
 
-            settled_pnl = round(hist["realized_pnl_usd"], 2)
-            entry_px = (
-                hist["open_avg_price"]
-                if hist.get("open_avg_price", 0) > 0
-                else float(leg["entry_price"])
-            )
             closed_ts = (
                 hist["closed_at_ts"]
                 if hist.get("closed_at_ts", 0) > 0
                 else time.time()
             )
+            is_overlapping = await self.db.has_overlapping_leg(
+                symbol=sym,
+                direction=direction,
+                exclude_leg_id=int(leg["id"]),
+                opened_at=float(leg["opened_at"]),
+                closed_at=closed_ts,
+            )
+            if is_overlapping:
+                # Use leg's own entry_price & actual close fill price (never merged openAveragePrice)
+                entry_px = float(leg["entry_price"])
+                exit_px = float(hist.get("close_avg_price") or entry_px)
+                exit_fee = 0.0
+                if hasattr(self.adapter, "fetch_filled_close_order"):
+                    fm = await self.adapter.fetch_filled_close_order(
+                        symbol=sym,
+                        sl_order_id=leg.get("sl_order_id"),
+                        tp_order_id=leg.get("tp_order_id"),
+                    )
+                    if fm and float(fm.get("avg_price") or 0) > 0:
+                        exit_px = float(fm["avg_price"])
+                        exit_fee = abs(float(fm.get("fee_usd") or 0.0))
+                rem = float(leg["remaining_contracts"])
+                cs = float(leg["contract_size"])
+                sign = 1.0 if direction == "long" else -1.0
+                gross = sign * (exit_px - entry_px) * rem * cs
+                est_open_fee = (
+                    0.0002 if "maker" in str(leg.get("entry_mode_used") or "") else 0.0006
+                ) * float(leg["notional_usd"])
+                if exit_fee <= 0:
+                    exit_fee = 0.0006 * (rem * cs * exit_px)
+                settled_pnl = round(float(leg.get("realized_pnl_usd") or 0.0) + gross - exit_fee - est_open_fee, 2)
+            else:
+                settled_pnl = round(hist["realized_pnl_usd"], 2)
+                entry_px = (
+                    hist["open_avg_price"]
+                    if hist.get("open_avg_price", 0) > 0
+                    else float(leg["entry_price"])
+                )
 
             await self.db.update_leg(
                 leg["id"],
@@ -1770,6 +1893,15 @@ class BasketExecutor:
             basket_changed = False
             for leg in b["legs"]:
                 if leg["status"] != "CLOSED":
+                    continue
+                # Never overwrite overlapping legs with BloFin's merged positions-history record!
+                if await self.db.has_overlapping_leg(
+                    symbol=leg["symbol"],
+                    direction=leg["direction"],
+                    exclude_leg_id=int(leg["id"]),
+                    opened_at=float(leg["opened_at"]),
+                    closed_at=float(leg["closed_at"]) if leg.get("closed_at") else None,
+                ):
                     continue
                 hist = await self.adapter.fetch_closed_position_pnl(
                     symbol=leg["symbol"],

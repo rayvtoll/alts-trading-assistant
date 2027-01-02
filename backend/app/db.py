@@ -298,6 +298,38 @@ class Database:
         )
         return (await cur.fetchone()) is not None
 
+    async def has_overlapping_leg(
+        self,
+        symbol: str,
+        direction: str,
+        exclude_leg_id: int,
+        opened_at: float,
+        closed_at: Optional[float] = None,
+    ) -> bool:
+        """
+        Return True if another non-FAILED live leg with the same (symbol, direction)
+        had an overlapping lifetime [opened_at, closed_at].
+        When True, BloFin merged those legs into one exchange position, so BloFin's
+        positions-history openAveragePrice / realizedPnl reflects the MERGED position
+        and must NOT overwrite this individual leg's entry_price or realized_pnl_usd.
+        """
+        end_ts = float(closed_at) if closed_at else time.time()
+        cur = await self.conn.execute(
+            """
+            SELECT 1 FROM basket_legs l
+            JOIN baskets b ON b.id = l.basket_id
+            WHERE b.dry_run = 0
+              AND l.symbol = ? AND l.direction = ? AND l.id != ?
+              AND l.status != 'FAILED'
+              AND l.contracts > 0
+              AND l.opened_at <= ?
+              AND (l.closed_at IS NULL OR l.closed_at >= ?)
+            LIMIT 1
+            """,
+            (symbol, direction, exclude_leg_id, end_ts + 5.0, opened_at - 5.0),
+        )
+        return (await cur.fetchone()) is not None
+
     async def get_basket(self, basket_id: int) -> Optional[dict[str, Any]]:
         cur = await self.conn.execute("SELECT * FROM baskets WHERE id = ?", (basket_id,))
         row = await cur.fetchone()

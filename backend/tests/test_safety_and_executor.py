@@ -862,3 +862,156 @@ async def test_dual_baskets_and_background_limit_chase_open_and_close(tmp_path):
     assert closed_b.status == "CLOSED"
     assert closed_b.legs[0].status == "CLOSED"
     await db.close()
+
+
+@pytest.mark.asyncio
+async def test_reconcile_detects_overlapping_basket_sl_hit_while_sibling_remains_open(tmp_path):
+    import time as _t
+
+    db = Database(tmp_path / "test_overlap_reconcile.db")
+    await db.connect()
+    settings = Settings(
+        dry_run=False,
+        blofin_api_key="k",
+        blofin_secret="s",
+        blofin_password="p",
+    )
+    adapter = MockAdapter()
+    scanner = MarketScanner(adapter=adapter, settings=settings)  # type: ignore[arg-type]
+    executor = BasketExecutor(adapter=adapter, db=db, scanner=scanner, settings=settings)  # type: ignore[arg-type]
+
+    # Basket 1 & Basket 2 BOTH hold SOL/USDT:USDT LONG (overlapping same-side positions)
+    b1 = await executor.execute_basket(
+        ExecuteBasketRequest(
+            symbols=["SOL/USDT:USDT"],
+            direction="long",
+            sl_pct=7.0,
+            leverage=7,
+            auto_tp_enabled=True,
+            tp_sl_multiplier=2.0,
+            entry_mode="market",
+        )
+    )
+    b2 = await executor.execute_basket(
+        ExecuteBasketRequest(
+            symbols=["SOL/USDT:USDT"],
+            direction="long",
+            sl_pct=7.0,
+            leverage=7,
+            auto_tp_enabled=True,
+            tp_sl_multiplier=2.0,
+            entry_mode="market",
+        )
+    )
+
+    leg1 = b1.legs[0]
+    leg2 = b2.legs[0]
+    for leg in (leg1, leg2):
+        await db.update_leg(leg.id, {"opened_at": _t.time() - 120.0})
+
+    # Simulate Basket 1's SL firing on BloFin while Basket 2's contracts remain open!
+    async def open_pos_only_b2(symbols=None, raise_on_error=False):
+        return [{"symbol": "SOL/USDT:USDT", "side": "long", "contracts": leg2.contracts}]
+
+    async def filled_order_for_b1(symbol: str, sl_order_id=None, tp_order_id=None):
+        if sl_order_id == leg1.sl_order_id:
+            return {
+                "reason": "SL",
+                "order_id": "ORD-SL-1",
+                "algo_id": leg1.sl_order_id,
+                "avg_price": 139.5,
+                "filled_size": leg1.contracts,
+                "fee_usd": 0.50,
+                "closed_at_ts": _t.time() - 10.0,
+            }
+        return None
+
+    adapter.fetch_open_positions = open_pos_only_b2  # type: ignore[attr-defined]
+    adapter.fetch_filled_close_order = filled_order_for_b1  # type: ignore[attr-defined]
+    adapter.calls.clear()
+
+    closed_n = await executor.reconcile_open_live_legs()
+    assert closed_n == 1
+
+    b1_after = await executor.get_enriched_basket(b1.id)
+    b2_after = await executor.get_enriched_basket(b2.id)
+    assert b1_after.status == "CLOSED"
+    assert b1_after.legs[0].status == "CLOSED"
+    assert b1_after.legs[0].realized_pnl_usd < 0.0
+    # Sibling Basket 2 must remain completely OPEN and its SL must NOT be cancelled!
+    assert b2_after.status == "OPEN"
+    assert b2_after.legs[0].status == "OPEN"
+    assert b2_after.legs[0].remaining_contracts == pytest.approx(leg2.contracts)
+    assert not any(leg2.sl_order_id in c for c in adapter.calls)
+    # Basket 1's leftover TP order WAS cleaned up
+    assert any(leg1.tp_order_id in c for c in adapter.calls)
+    await db.close()
+
+
+@pytest.mark.asyncio
+async def test_overlapping_baskets_preserve_individual_entry_and_pnl_instead_of_merged_history(tmp_path):
+    db = Database(tmp_path / "test_overlap_pnl.db")
+    await db.connect()
+    settings = Settings(
+        dry_run=False,
+        blofin_api_key="k",
+        blofin_secret="s",
+        blofin_password="p",
+        chase_poll_sec=0.3,
+        chase_timeout_sec=3.0,
+    )
+    adapter = MockAdapter(fill_limit_immediately=True)
+    scanner = MarketScanner(adapter=adapter, settings=settings)  # type: ignore[arg-type]
+    executor = BasketExecutor(adapter=adapter, db=db, scanner=scanner, settings=settings)  # type: ignore[arg-type]
+
+    # Basket 1 shorts SUI @ 3.00, then price drops and Basket 2 shorts SUI @ 2.80
+    adapter._prices["SUI/USDT:USDT"] = 3.00
+    b1 = await executor.execute_basket(
+        ExecuteBasketRequest(
+            symbols=["SUI/USDT:USDT"],
+            direction="short",
+            sl_pct=7.0,
+            leverage=7,
+            auto_tp_enabled=False,
+            entry_mode="market",
+        )
+    )
+    adapter._prices["SUI/USDT:USDT"] = 2.80
+    b2 = await executor.execute_basket(
+        ExecuteBasketRequest(
+            symbols=["SUI/USDT:USDT"],
+            direction="short",
+            sl_pct=7.0,
+            leverage=7,
+            auto_tp_enabled=False,
+            entry_mode="market",
+        )
+    )
+
+    # BloFin's positions-history returns a MERGED entry (2.90) and partial PnL (+$3.00)
+    async def fake_merged_hist(**kwargs):
+        return {
+            "realized_pnl_usd": 3.00,
+            "open_avg_price": 2.90,
+            "close_avg_price": 2.80,
+            "fee_usd": -0.20,
+            "closed_at_ts": 1_700_000_100.0,
+        }
+
+    adapter.fetch_closed_position_pnl = fake_merged_hist  # type: ignore[attr-defined]
+
+    # Close Basket 1 @ 2.80 (true profit ~$94 on ~476 contracts @ 3.00->2.80, NOT merged $3.00!)
+    c1 = await executor.close_basket(b1.id, close_mode="limit_chase")
+    c2 = await executor.close_basket(b2.id, close_mode="limit_chase")
+    assert c1.legs[0].entry_price == pytest.approx(3.00)
+    assert c2.legs[0].entry_price == pytest.approx(2.80)
+    assert c1.legs[0].realized_pnl_usd > 80.0
+    assert abs(c2.legs[0].realized_pnl_usd) < 2.0
+
+    # Running Sync BloFin PnL must NOT overwrite overlapping legs with merged 2.90 / $3.00!
+    res = await executor.sync_live_baskets_with_exchange()
+    assert res["updated_legs"] == 0
+    b1_after = await executor.get_enriched_basket(b1.id)
+    assert b1_after.legs[0].entry_price == pytest.approx(3.00)
+    assert b1_after.legs[0].realized_pnl_usd > 80.0
+    await db.close()

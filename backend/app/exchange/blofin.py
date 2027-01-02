@@ -553,6 +553,65 @@ class BloFinAdapter:
             "closed_at_ts": float(best_row.get("updateTime") or 0.0) / 1000.0,
         }
 
+    async def fetch_filled_close_order(
+        self,
+        symbol: str,
+        sl_order_id: Optional[str] = None,
+        tp_order_id: Optional[str] = None,
+    ) -> Optional[dict[str, Any]]:
+        """
+        Query BloFin /api/v1/trade/orders-history for a strictly matching FILLED close order
+        whose algoId == sl_order_id (SL trigger fired) or orderId == tp_order_id (TP limit filled).
+        Used to reconcile individual legs cleanly when multiple baskets share the same (symbol, side).
+        """
+        if not self.settings.has_credentials:
+            return None
+        sl_id = str(sl_order_id or "").strip()
+        tp_id = str(tp_order_id or "").strip()
+        if not sl_id and not tp_id:
+            return None
+
+        method = getattr(self.blofin, "privateGetTradeOrdersHistory", None)
+        if method is None:
+            return None
+
+        market = self._markets.get(symbol) or {}
+        inst_id = str(market.get("id") or symbol.split(":")[0].replace("/", "-"))
+        try:
+            resp = await self._paced_private(method, {"instId": inst_id, "limit": "50"})
+            rows = resp.get("data") or []
+        except Exception as exc:
+            logger.debug("orders-history fetch failed for %s: %s", symbol, exc)
+            return None
+
+        for row in rows:
+            state = str(row.get("state") or "").lower()
+            filled_sz = float(row.get("filledSize") or 0.0)
+            if state != "filled" or filled_sz <= 0:
+                continue
+            row_algo = str(row.get("algoId") or "").strip()
+            row_oid = str(row.get("orderId") or "").strip()
+
+            reason: Optional[str] = None
+            if sl_id and row_algo and row_algo == sl_id:
+                reason = "SL"
+            elif tp_id and row_oid and row_oid == tp_id:
+                reason = "TP"
+            if reason is None:
+                continue
+
+            return {
+                "reason": reason,
+                "order_id": row_oid,
+                "algo_id": row_algo,
+                "avg_price": float(row.get("averagePrice") or 0.0),
+                "filled_size": filled_sz,
+                "fee_usd": abs(float(row.get("fee") or 0.0)),
+                "closed_at_ts": float(row.get("updateTime") or 0.0) / 1000.0,
+            }
+
+        return None
+
     async def cancel_order_safe(
         self,
         order_id: str,
